@@ -226,16 +226,18 @@ def plot_folds(fold_info: list[dict], path) -> None:
     b2 = ax.bar(x + w / 2 + 0.01, bh, width=w, color=viz.S2, label="Buy & Hold")
     ax.axhline(0, color=viz.NEUTRAL, linewidth=1)
     span = max(max(map(abs, strat + bh)), 1.0)
-    for bars, vals in ((b1, strat), (b2, bh)):
-        for rect, v in zip(bars, vals):
-            off = span * 0.02
-            ax.text(rect.get_x() + rect.get_width() / 2, v + (off if v >= 0 else -off),
-                    f"{v:+.1f}%", ha="center", va="bottom" if v >= 0 else "top",
-                    fontsize=8, color=viz.TEXT)
-    for i, r in enumerate(fold_info):
-        if not r.get("trading_aktif", True):
-            ax.text(i - w / 2, span * 0.06, "tidak\ntrading", ha="center",
-                    fontsize=7.5, color=viz.TEXT_2)
+    active = [r.get("trading_aktif", True) for r in fold_info]
+    off = span * 0.02
+    for bars, vals, is_strat in ((b1, strat, True), (b2, bh, False)):
+        for i, (rect, v) in enumerate(zip(bars, vals)):
+            cx = rect.get_x() + rect.get_width() / 2
+            if is_strat and not active[i]:
+                # fold tanpa edge di validasi: tulis keterangan, bukan "+0,0%"
+                ax.text(cx, off, "tidak\ntrading", ha="center", va="bottom",
+                        fontsize=7.5, color=viz.TEXT_2)
+                continue
+            ax.text(cx, v + (off if v >= 0 else -off), f"{v:+.1f}%", ha="center",
+                    va="bottom" if v >= 0 else "top", fontsize=8, color=viz.TEXT)
     ax.set_xticks(x, labels)
     ax.set_ylim(-span * 1.25, span * 1.25)
     viz.style_axes(ax, "ROI out-of-sample per fold walk-forward", "", "return (%)")

@@ -17,9 +17,11 @@ logs/*
 
 # model hasil training lokal tidak di-commit (bisa puluhan MB per run);
 # hanya model referensi yang dilatih di data BTC asli yang diterbitkan
+# (8 tahun = LATEST, ~6 tahun = pembanding)
 models/*
 !models/LATEST
 !models/20261203_083859_BTCUSDT_1h_cnn_bigru/
+!models/20261203_110702_BTCUSDT_1h_cnn_bigru/
 
 # jangan pernah commit kredensial
 .env

@@ -212,10 +212,10 @@ python -m shared.registry                                   # daftar model tersi
 python develop/deployment.py --model <nama_run>              # sinyal live dari model tertentu
 ```
 
-Repo ini menyertakan satu model 1 jam yang sudah dilatih di data BTC/USD asli
-(lihat `models/LATEST`), jadi simulasi bisa langsung dijalankan tanpa training.
-Model ini dilatih dengan data Jan 2021 – Des 2026 (≈6 tahun, `--days 2162`);
-training baru memakai default 8 tahun.
+Repo ini menyertakan dua model 1 jam yang sudah dilatih di data BTC/USD asli,
+jadi simulasi bisa langsung dijalankan tanpa training: model 8 tahun
+(`models/LATEST`, dipakai otomatis) dan model ≈6 tahun sebagai pembanding
+(pilih dengan `--model`). Lihat [hasil pengujian](#hasil-pengujian-di-data-btc-asli).
 Model hasil training Anda sendiri tidak ikut ter-commit (diabaikan `.gitignore`).
 
 ### 3) Sinyal terkini & monitoring
@@ -329,43 +329,58 @@ manajemen risiko, bukan dari hasil backtest.
 
 ## Hasil pengujian di data BTC asli
 
-Data: BTC/USD per jam dari Bitstamp, Jan 2021 → Des 2026 (51.883 candle).
-Walk-forward 4 fold; periode out-of-sample **2 Mar 2025 → 1 Des 2026**, saat
-BTC turun dari ~94rb ke ~59rb. Modal 10.000 USDT, fee 0,04% + slippage 0,02%
-per sisi. Semua angka di bawah berasal dari prediksi yang tidak pernah dilihat
-model saat training.
+Repo ini berisi dua model 1 jam yang dilatih di data BTC/USD asli (Bitstamp).
+Keduanya dimuat dari disk saat simulasi, dan prediksinya dicocokkan dengan
+prediksi saat training (selisih maks < 10⁻¹⁶).
 
-| | Versi lama | Run 1 | Run 2 | **Run 3 = model di repo** |
-|---|---|---|---|---|
-| ROI | −10,81% | +3,79% | +19,48% | **+12,61%** |
-| Sharpe Ratio | −1,12 | +0,35 | +1,23 | **+1,11** |
-| Maximum Drawdown | −14,20% | −7,71% | −6,59% | **−6,76%** |
-| Jumlah posisi | 230 | 93 | 129 | 78 |
-| Profit factor | 0,80 | 1,09 | 1,33 | 1,40 |
-| SQN | – | −0,08 | 1,27 | 1,04 |
-| Fold untung | – | 2 dari 4 | 4 dari 4 | 4 dari 4 |
-| Buy & Hold di periode sama | −29,70% | −29,70% | −29,40% | −28,98% |
+| Model | Data training | Walk-forward | Status |
+|---|---|---|---|
+| `20261203_110702_BTCUSDT_1h_cnn_bigru` | 8 tahun (Des 2018 – Des 2026, 70.110 candle) | 5 fold | **LATEST** (dipakai otomatis) |
+| `20261203_083859_BTCUSDT_1h_cnn_bigru` | ≈6 tahun (Jan 2021 – Des 2026, 51.874 candle) | 4 fold | disimpan sebagai pembanding |
 
-Run 1 dan 2 memakai file CSV lokal; run 3 dilatih dengan `--source bitstamp`
-dan disimpan di `models/` sehingga bisa disimulasikan ulang di komputer mana
-pun. Hasil run 3 di atas dihasilkan oleh **model yang dimuat dari disk**:
-prediksi ke-15.339 candle cocok dengan prediksi saat training (selisih maks
-1,1×10⁻¹⁶). Per fold (strategi vs buy & hold): +5,55% vs +37,60% ·
-+5,48% vs −18,51% · +0,37% vs −36,26% · +0,78% vs −0,74%.
+Modal 10.000 USDT, risiko 1% per posisi, fee 0,04% + slippage 0,02% per sisi.
+Semua angka berasal dari prediksi yang tidak pernah dilihat model saat training.
 
-![ROI per fold](docs/img/walkforward_folds_btc_2025_2026.png)
-![Kurva ekuitas](docs/img/equity_curve_btc_2025_2026.png)
+### Model 8 tahun (LATEST) — out-of-sample Jul 2024 → Des 2026
+
+| ROI | Sharpe | Max DD | Posisi | Profit factor | SQN | Fold untung | Buy & Hold |
+|---|---|---|---|---|---|---|---|
+| +3,07% (+1,28%/tahun) | 0,18 | −12,82% | 217 | 1,03 | 0,06 | 2 dari 5 | −6,69% (MDD −55,84%) |
+
+Per fold (strategi vs buy & hold): Jul 2024–Jan 2025 −3,78% vs +57,42% ·
+Jan–Jun 2025 tidak trading (tanpa edge di validasi) vs +6,31% ·
+Jun–Des 2025 +7,69% vs −19,14% · Des 2025–Jun 2026 +0,02% vs −28,67% ·
+Jun–Des 2026 −0,56% vs −3,55%. Fee total 1.524 USDT memakan hampir seluruh
+untung kotor.
+
+![ROI per fold](docs/img/walkforward_folds_1h_8tahun.png)
+![Kurva ekuitas](docs/img/equity_curve_1h_8tahun.png)
+
+### Perbandingan di periode yang sama — Mar 2025 → Des 2026
+
+| | Versi lama | Run 1 | Run 2 | Model 6 tahun | **Model 8 tahun** |
+|---|---|---|---|---|---|
+| ROI | −10,81% | +3,79% | +19,48% | +12,61% | **+7,12%** |
+| Sharpe Ratio | −1,12 | +0,35 | +1,23 | +1,11 | **+0,52** |
+| Maximum Drawdown | −14,20% | −7,71% | −6,59% | −6,76% | **−11,56%** |
+| Jumlah posisi | 230 | 93 | 129 | 78 | 127 |
+| Profit factor | 0,80 | 1,09 | 1,33 | 1,40 | 1,12 |
+| SQN | – | −0,08 | 1,27 | 1,04 | 0,29 |
+| Buy & Hold | −29,70% | −29,70% | −29,40% | −28,98% | −28,98% |
+
+Run 1 dan 2 memakai data 6 tahun dari file CSV lokal dan tidak disimpan.
 
 **Cara membaca hasil ini dengan jujur:**
 
-* **Variasi antar-run lebih besar daripada edge-nya.** Ketiga run memakai data
-  dan metode yang praktis sama, tetapi ROI-nya +3,8%, +19,5%, dan +12,6%. Satu angka backtest tidak bisa dipercaya
-  sendirian. Sebelum mempercayai model, jalankan beberapa seed dan lihat
-  sebarannya:
-  `for s in 1 2 3 4 5; do python model_building/train_model.py --source bitstamp --days 2162 --n-folds 4 --seed $s && python develop/simulate_trading.py | grep "ROI  "; done`
-* Yang **konsisten** di ketiga run: hasil positif, drawdown kecil (−6,6% s.d.
-  −7,7%) saat BTC jatuh −55,8% dari puncaknya, agen hanya di pasar 4–8% waktu,
-  dan jauh lebih baik daripada versi lama.
+* **Variasi antar-run lebih besar daripada edge-nya.** Empat run dengan metode
+  yang sama memberi ROI +3,8% sampai +19,5% di periode yang sama. Satu angka
+  backtest tidak bisa dipercaya sendirian.
+* **Data 8 tahun tidak terbukti lebih baik.** Model 8 tahun lebih lemah daripada
+  model 6 tahun di periode yang sama, tetapi selisihnya masih di dalam rentang
+  variasi antar-run. Data 2018–2020 berasal dari rezim pasar yang berbeda.
+* **Yang konsisten:** semua versi baru positif saat BTC turun, dengan drawdown
+  jauh di bawah buy & hold. Saat pasar naik kuat (Jul 2024 – Jan 2025), agen
+  tertinggal jauh dari buy & hold.
 * Model lama terlihat lebih "akurat" (balanced accuracy 0,41) tetapi edge
   arahnya nol: ia pintar menebak kapan pasar *diam*, bukan *ke mana* pasar
   bergerak. Akurasi klasifikasi bukan ukuran profitabilitas.
@@ -374,17 +389,20 @@ prediksi ke-15.339 candle cocok dengan prediksi saat training (selisih maks
   menciptakan edge — edge harus datang dari model.
 * Ini belum layak untuk modal sungguhan. Perlakukan sebagai titik awal riset.
 
-Simulasikan ulang model run 3 yang ada di repo (tanpa training, beberapa menit):
+Simulasikan model di repo (tanpa training, beberapa menit):
 
 ```bash
-python develop/simulate_trading.py          # memuat models/LATEST
+python develop/simulate_trading.py                                              # model 8 tahun (LATEST)
+python develop/simulate_trading.py --model 20261203_083859_BTCUSDT_1h_cnn_bigru  # model 6 tahun
+python develop/simulate_trading.py --start 2025-03-02 --end 2026-12-01          # periode tertentu
 ```
 
-Latih model baru dengan pengaturan yang sama (~35 menit di 2 CPU):
+Latih ulang dengan pengaturan yang sama (~50 menit di 2 CPU), atau ukur
+sebaran hasil dengan beberapa seed:
 
 ```bash
-python model_building/train_model.py --source bitstamp --days 2162 --n-folds 4
-python develop/simulate_trading.py
+python model_building/train_model.py --source bitstamp
+for s in 1 2 3 4 5; do python model_building/train_model.py --source bitstamp --seed $s && python develop/simulate_trading.py | grep "ROI  "; done
 ```
 
 **Langkah riset berikutnya yang disarankan:** filter biaya-terhadap-risiko

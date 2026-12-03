@@ -13,12 +13,17 @@ Alur singkat input -> output
                risiko, lalu mencatat hasil akhir ke ROI, Sharpe Ratio, dan
                Maximum Drawdown.
 
-Secara default sinyal diambil dari `artifacts/wf_predictions.csv`, yaitu
-prediksi WALK-FORWARD: setiap bar diprediksi oleh model yang hanya dilatih
-dengan data sebelum bar tersebut. Inilah satu-satunya cara backtest yang
-bebas dari kebocoran data masa depan. Gunakan `--signals model` bila ingin
-memakai model final untuk memprediksi ulang seluruh periode (nilainya akan
-terlihat lebih bagus, tetapi optimistis dan tidak realistis).
+Simulasi MEMUAT MODEL TERSIMPAN dari models/<run>/ (default models/LATEST):
+
+  --mode walkforward  (default) memuat model setiap fold dari folds/fold_k/ dan
+                      memprediksi periode test fold itu — periode yang tidak
+                      pernah dilihat model tersebut. Hasilnya dicocokkan dengan
+                      prediksi saat training sebagai bukti model yang sama.
+  --mode forward      memuat model final dari final/ dan menyimulasikan candle
+                      SETELAH data training berakhir (forward test / paper
+                      trading pada data baru).
+  --mode replay       membaca prediksi yang dibuat saat training (cepat, tanpa
+                      memuat model).
 
 Laporan yang dihasilkan:
 
@@ -44,12 +49,13 @@ Asumsi eksekusi (dibuat realistis, bukan optimistis)
 
 Pemakaian
 ---------
-    python develop/simulate_trading.py                      # sinyal walk-forward OOS
-    python develop/simulate_trading.py --signals model     # pakai model final
-    python develop/simulate_trading.py --period all
-    python develop/simulate_trading.py --start 2025-01-01 --end 2025-06-30
-    python develop/simulate_trading.py --capital 5000 --stop-loss-atr 1.5 --threshold 0.5
-    python develop/simulate_trading.py --no-short           # hanya posisi BUY
+    python develop/simulate_trading.py                          # model fold, historis
+    python develop/simulate_trading.py --mode forward           # model final, data baru
+    python develop/simulate_trading.py --model <nama_run>       # pilih model tersimpan
+    python develop/simulate_trading.py --start 2025-06-01 --end 2025-12-31
+    python develop/simulate_trading.py --capital 5000 --risk-pct 0.005
+    python develop/simulate_trading.py --no-short               # hanya posisi BUY
+    python -m shared.registry                                   # daftar model tersimpan
 ===============================================================================
 """
 
@@ -64,14 +70,16 @@ if str(_ROOT) not in _sys.path:
 
 import argparse
 import json
+from pathlib import Path
 import numpy as np
 import pandas as pd
 
 from shared import viz
 from shared.backtest import Backtester, EXIT_REASONS, compute_stats
-from shared.config import ARTIFACT_DIR, REPORT_DIR, Config, dump_json
+from shared.config import REPORT_DIR, Config, dump_json
 from model_building.data_collection import collect
-from develop.deployment import load_bundle, predict_frame
+from develop.deployment import (load_bundle, predict_folds, predict_frame,
+                                verify_against_training)
 
 # ======================================================================
 # Laporan
@@ -207,17 +215,48 @@ def plot_exit_reasons(trades: pd.DataFrame, path) -> None:
 
 
 # ======================================================================
+# Data untuk model tersimpan
+# ======================================================================
+def load_data_for_run(cfg: Config, manifest: dict, source: str | None,
+                      no_cache: bool, live: bool) -> pd.DataFrame:
+    """
+    Ambil data yang cukup untuk model tersimpan: fitur butuh histori sejak awal
+    data training (data_start), jadi periode unduhan diperpanjang bila perlu.
+    Untuk forward test (live=True) sumber statis (CSV/sintetis) diganti data
+    pasar terbaru, karena data baru tidak mungkin ada di file lama.
+    """
+    trained_src = cfg.source
+    if source:
+        cfg.source = source
+    elif trained_src == "csv" and (live or not Path(cfg.csv_path).exists()):
+        cfg.source = "auto"
+    elif trained_src == "synthetic" and live:
+        cfg.source = "auto"
+    if cfg.source != trained_src:
+        print(f"   data     : {cfg.source} (training memakai {trained_src})")
+    # data sintetis dibangun ulang dari ujung akhirnya: memperpanjang periode
+    # mengubah SEMUA harganya, jadi panjangnya harus sama persis dengan training
+    if manifest.get("data_start") and cfg.source != "synthetic":
+        need = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(manifest["data_start"])).days + 3
+        cfg.history_days = max(cfg.history_days, need)
+    return collect(cfg, use_cache=not no_cache)
+
+
+# ======================================================================
 # MAIN
 # ======================================================================
 def main() -> None:
     ap = argparse.ArgumentParser(description="Simulasi trading BTC dengan model CNN-BiGRU")
-    ap.add_argument("--signals", default="auto",
-                    choices=["auto", "walkforward", "model"],
-                    help="auto = pakai prediksi walk-forward bila tersedia; "
-                         "walkforward = wajib pakai prediksi OOS tiap fold; "
-                         "model = prediksi ulang dengan model final")
-    ap.add_argument("--period", default="test", choices=["test", "all"],
-                    help="test = out-of-sample (default), all = seluruh data")
+    ap.add_argument("--model", default=None,
+                    help="nama run di models/ (default: models/LATEST)")
+    ap.add_argument("--mode", default="walkforward",
+                    choices=["walkforward", "forward", "replay"],
+                    help="walkforward = muat model tiap fold, simulasikan periode "
+                         "test-nya; forward = muat model final, simulasikan data "
+                         "SETELAH training; replay = baca prediksi saat training (cepat)")
+    ap.add_argument("--source", default=None,
+                    choices=["auto", "binance", "yahoo", "bitstamp", "synthetic"],
+                    help="sumber data (default: sumber saat training)")
     ap.add_argument("--start", default="", help="tanggal mulai, mis. 2025-01-01")
     ap.add_argument("--end", default="", help="tanggal akhir")
     ap.add_argument("--capital", type=float, default=None)
@@ -244,8 +283,9 @@ def main() -> None:
     a = ap.parse_args()
 
     # ---- muat model + konfigurasi training, lalu override parameter simulasi
-    bundle = load_bundle()
+    bundle = load_bundle(a.model)
     cfg: Config = bundle["cfg"]
+    run_dir, manifest = bundle["run_dir"], bundle["manifest"]
     if a.capital is not None: cfg.initial_capital = a.capital
     if a.sizing is not None: cfg.sizing = a.sizing
     if a.risk_pct is not None: cfg.risk_pct = a.risk_pct
@@ -266,40 +306,69 @@ def main() -> None:
     print(" SIMULASI TRADING — memuat data & sinyal model")
     print("=" * 72)
 
-    # ---- sumber sinyal
-    wf_path = ARTIFACT_DIR / "wf_predictions.csv"
-    scheme = bundle["metrics"].get("validation_scheme", "holdout")
-    if wf_path.exists() and scheme != "walkforward":
-        print(f"   [warn] {wf_path.name} berasal dari training lain (model saat ini: "
-              f"{scheme}) — diabaikan")
-        wf_path = ARTIFACT_DIR / "__tidak_ada__.csv"
-    use_wf = (a.signals == "walkforward"
-              or (a.signals == "auto" and wf_path.exists()))
+    print(f"   model    : {run_dir.name}")
+    scheme = manifest.get("validation_scheme",
+                          bundle["metrics"].get("validation_scheme", "holdout"))
+    step = pd.Timedelta(hours=24 / cfg.bars_per_day)
 
-    if use_wf:
-        if not wf_path.exists():
-            raise SystemExit(f"{wf_path} tidak ada. Jalankan training dengan "
-                             f"--validation walkforward lebih dulu.")
-        pred = pd.read_csv(wf_path)
-        n_folds = pred["fold"].nunique() if "fold" in pred.columns else 0
-        print(f"   sinyal   : prediksi OUT-OF-SAMPLE walk-forward "
-              f"({n_folds} fold, {len(pred)} bar)")
-        print(f"   catatan  : setiap bar diprediksi oleh model yang HANYA "
-              f"dilatih dengan data sebelumnya")
-        signal_mode = "walk-forward out-of-sample"
-    else:
-        df_raw = collect(cfg, use_cache=not a.no_cache)
+    if a.mode == "replay":
+        src = run_dir / "wf_predictions.csv"
+        if not src.exists():
+            raise SystemExit(f"{src} tidak ada (model holdout atau format lama). "
+                             f"Pakai --mode forward.")
+        pred = pd.read_csv(src)
+        print(f"   sinyal   : REPLAY prediksi out-of-sample yang dibuat saat training "
+              f"({pred['fold'].nunique()} fold, {len(pred)} candle)")
+        signal_mode = "replay prediksi walk-forward (out-of-sample)"
+
+    elif a.mode == "walkforward":
+        df_raw = load_data_for_run(cfg, manifest, a.source, a.no_cache, live=False)
+        print("   sinyal   : MODEL FOLD dimuat dari disk; tiap periode diprediksi oleh "
+              "model yang\n              hanya dilatih dengan data sebelum periode itu")
+        pred = predict_folds(bundle, df_raw)
+        chk = verify_against_training(pred, run_dir)
+        if chk and chk.get("n"):
+            ok = chk["max_abs_diff"] < 1e-3
+            print(f"   verifikasi: {chk['n']} candle dibandingkan dengan prediksi saat "
+                  f"training -> selisih probabilitas maks {chk['max_abs_diff']:.2e}, "
+                  f"kelas sama {chk['label_sama_pct']:.2f}% "
+                  f"{'(model tersimpan = model yang dievaluasi)' if ok else ''}")
+            if not ok:
+                print("              selisih > 1e-3: data berbeda dari saat training "
+                      "(sumber/periode lain) — hasil tidak identik dengan laporan training")
+        signal_mode = "model fold tersimpan (walk-forward out-of-sample)"
+
+    else:   # forward
+        df_raw = load_data_for_run(cfg, manifest, a.source, a.no_cache, live=True)
         pred = predict_frame(bundle, df_raw)
+        pred["timestamp"] = pd.to_datetime(pred["timestamp"], utc=True)
         if scheme == "walkforward":
-            # model final walk-forward dilatih dengan SELURUH data: tidak ada
-            # periode yang benar-benar out-of-sample untuk model ini
-            print("   sinyal   : model final — PERINGATAN: model ini dilatih dengan "
-                  "seluruh data,\n              jadi hasil berikut IN-SAMPLE "
-                  "(terlalu optimistis). Pakai --signals walkforward.")
-            signal_mode = "model final (IN-SAMPLE, optimistis)"
+            oos_start = pd.Timestamp(manifest.get("data_end", pred["timestamp"].iloc[0])) + step
         else:
-            print("   sinyal   : model final (prediksi ulang)")
-            signal_mode = "model final"
+            hs = manifest.get("holdout_test_start") or bundle["metrics"].get("test_start_timestamp")
+            oos_start = pd.Timestamp(hs) if hs else pred["timestamp"].iloc[0]
+        if not a.start:
+            pred = pred[pred["timestamp"] >= oos_start]
+            n_new = len(pred)
+            print(f"   sinyal   : MODEL FINAL dimuat dari disk, forward test pada data "
+                  f"yang belum pernah dilihatnya\n              (mulai {oos_start}, "
+                  f"{n_new} candle)")
+            if n_new < 30:
+                raise SystemExit(
+                    f"\n   Baru ada {n_new} candle setelah data training berakhir "
+                    f"({manifest.get('data_end', '?')}).\n   Forward test butuh data "
+                    f"baru — jalankan lagi setelah beberapa hari/minggu, atau pakai "
+                    f"--mode walkforward untuk simulasi historis yang tetap out-of-sample.")
+            signal_mode = "model final, forward test (out-of-sample)"
+        else:
+            in_sample = pd.Timestamp(a.start, tz="UTC") < oos_start
+            print(f"   sinyal   : MODEL FINAL dimuat dari disk")
+            if in_sample:
+                print(f"   PERINGATAN: periode sebelum {oos_start} sudah dilihat model final "
+                      f"saat training -> hasil\n              di bagian itu IN-SAMPLE "
+                      f"(terlalu optimistis). Untuk data historis pakai --mode walkforward.")
+            signal_mode = ("model final (sebagian IN-SAMPLE, optimistis)" if in_sample
+                           else "model final, forward test (out-of-sample)")
 
     # ---- pilih periode
     pred["timestamp"] = pd.to_datetime(pred["timestamp"], utc=True)
@@ -310,13 +379,6 @@ def main() -> None:
         if len(a.end.strip()) == 10:          # hanya tanggal -> sertakan sehari penuh
             end = end + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
         pred = pred[pred["timestamp"] <= end]
-    if a.period == "test" and not (a.start or a.end) and not use_wf:
-        ts = bundle["metrics"].get("test_start_timestamp")
-        if ts:
-            pred = pred[pred["timestamp"] >= pd.Timestamp(ts)]
-            label = ("TEST / out-of-sample" if scheme != "walkforward"
-                     else "periode test walk-forward (tetap IN-SAMPLE bagi model final)")
-            print(f"   periode  : {label} mulai {ts}")
     pred = pred.reset_index(drop=True)
 
     if len(pred) < 30:

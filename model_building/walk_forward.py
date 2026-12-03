@@ -29,11 +29,13 @@ sepanjang waktu — inilah yang dipakai oleh simulasi trading.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
 
-from shared.config import Config
+from shared.config import Config, dump_json
 from model_building.features import prepare_fold
 from model_building.model_dnn import DNNEnsemble, needs_sequence, resolve_backend
 from shared.backtest import backtest
@@ -151,8 +153,29 @@ def calibrate_threshold(val_frame: pd.DataFrame, cfg: Config) -> tuple[float, li
     return best["threshold"], table
 
 
+def _ts(df_feat: pd.DataFrame, i: int) -> str:
+    return str(df_feat["timestamp"].iloc[i])
+
+
+def save_fold(fold_dir: Path, model, scaler, fold: "Fold", df_feat: pd.DataFrame,
+              threshold: float, rec: dict) -> None:
+    """Simpan model + scaler + batas waktu fold agar simulasi bisa memuatnya lagi."""
+    fold_dir = Path(fold_dir)
+    model.save(fold_dir)
+    joblib.dump(scaler, fold_dir / "scaler.joblib")
+    dump_json(fold_dir / "fold.json", {
+        "fold": fold.k,
+        "train": [_ts(df_feat, fold.train_start), _ts(df_feat, fold.train_end - 1)],
+        "val": [_ts(df_feat, fold.val_start), _ts(df_feat, fold.val_end - 1)],
+        "test": [_ts(df_feat, fold.test_start), _ts(df_feat, fold.test_end - 1)],
+        "threshold": threshold,
+        "metrics": {k: v for k, v in rec.items() if k != "kalibrasi"},
+    })
+
+
 def run_walk_forward(df_feat: pd.DataFrame, feature_cols: list[str], cfg: Config,
-                     verbose: bool = True) -> tuple[pd.DataFrame, list[dict]]:
+                     verbose: bool = True,
+                     save_dir: Path | None = None) -> tuple[pd.DataFrame, list[dict]]:
     """
     Latih ulang model di setiap fold dan kumpulkan prediksi out-of-sample.
 
@@ -161,6 +184,9 @@ def run_walk_forward(df_feat: pd.DataFrame, feature_cols: list[str], cfg: Config
       2. threshold dikalibrasi di blok validasi (backtest dengan aturan yang
          sama persis dengan simulasi)
       3. blok test diprediksi; threshold fold ikut disimpan per baris
+
+    Bila save_dir diberikan, model + scaler + threshold setiap fold disimpan
+    ke save_dir/fold_k/ sehingga simulasi bisa memakai ulang model yang sama.
 
     Return:
         oos  : DataFrame prediksi OOS tersambung (+ kolom threshold & fold)
@@ -221,6 +247,9 @@ def run_walk_forward(df_feat: pd.DataFrame, feature_cols: list[str], cfg: Config
             "buy_hold_pct": fold_trade["buy_hold_return_pct"],
         }
         info.append(rec)
+        if save_dir is not None:
+            save_fold(Path(save_dir) / f"fold_{fold.k}", model, ds.scaler, fold,
+                      df_feat, thr, rec)
         if verbose:
             thr_txt = f"{thr:.2f}" if thr < NO_TRADE else "TIDAK TRADING (tanpa edge di validasi)"
             print(f"      -> accuracy {rec['accuracy']:.4f} | balanced "

@@ -269,7 +269,13 @@ class DNNModel:
                 "seed": self.seed,
                 "history": self.history}
         if self.backend == "keras":
-            self.model.save(out_dir / "model.keras")
+            # simpan TANPA state optimizer (Adam menyimpan 2x jumlah bobot) —
+            # tidak diperlukan untuk prediksi, dan membuat file ~3x lebih kecil
+            from tensorflow import keras
+            # (clone_model ikut menyalin optimizer, jadi bangun ulang dari config)
+            lean = keras.Model.from_config(self.model.get_config())
+            lean.set_weights(self.model.get_weights())
+            lean.save(out_dir / "model.keras")
         else:
             import joblib
             joblib.dump(self.model, out_dir / "model.joblib")
@@ -287,7 +293,7 @@ class DNNModel:
                   seed=meta.get("seed"))
         if obj.backend == "keras":
             from tensorflow import keras
-            obj.model = keras.models.load_model(out_dir / "model.keras")
+            obj.model = keras.models.load_model(out_dir / "model.keras", compile=False)
         else:
             import joblib
             obj.model = joblib.load(out_dir / "model.joblib")

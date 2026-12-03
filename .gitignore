@@ -15,6 +15,12 @@ logs/*
 !reports/.gitkeep
 !logs/.gitkeep
 
+# model hasil training lokal tidak di-commit (bisa puluhan MB per run);
+# hanya model referensi yang dilatih di data BTC asli yang diterbitkan
+models/*
+!models/LATEST
+!models/20261203_083859_BTCUSDT_1h_cnn_bigru/
+
 # jangan pernah commit kredensial
 .env
 *.key

@@ -71,18 +71,20 @@ deepBTC_learning/
 │   ├── config.py              Konfigurasi terpusat (semua parameter)
 │   ├── backtest.py            Mesin eksekusi agen + manajemen risiko + metrik
 │   ├── drift.py               Perhitungan PSI & baseline distribusi
+│   ├── registry.py            Penyimpanan model berversi (models/)
 │   └── viz.py                 Gaya grafik laporan
 │
-├── artifacts/             # keluaran training: model, scaler, config, metrics,
-│                          #   wf_predictions.csv (prediksi out-of-sample)
+├── models/                # MODEL TERSIMPAN, satu folder per training
+│   ├── LATEST                 nama run yang dipakai otomatis
+│   └── <run>/                 final/ + folds/fold_k/ + config + manifest
 ├── data/                  # cache data pasar (CSV)
 ├── reports/               # grafik & laporan evaluasi + simulasi
 ├── logs/                  # log prediksi & riwayat drift
 └── tests/                 # tes otomatis (pytest)
 ```
 
-Alur kerjanya: `model_building/` **menghasilkan** isi `artifacts/`,
-lalu `develop/` **mengonsumsi** `artifacts/` tersebut. Keduanya memakai
+Alur kerjanya: `model_building/` **menghasilkan** model di `models/<run>/`,
+lalu `develop/` **memuat** model tersebut dari disk. Keduanya memakai
 `shared/config.py` yang sama sehingga parameter training dan simulasi
 tidak pernah berbeda.
 
@@ -136,9 +138,10 @@ python model_building/train_model.py --source bitstamp --days 2162
 python model_building/train_model.py --source synthetic --days 400 --epochs 2 --ensemble 1
 ```
 
-Keluaran → `artifacts/` (model final, scaler, config, metrics, reference_stats,
-**wf_predictions.csv**) dan `reports/` (training_curve.png, confusion_matrix.png,
-**walkforward_folds.png**, class_report.txt).
+Keluaran → folder model baru `models/<tanggal>_<simbol>_<interval>_<arsitektur>/`
+(lihat [Model tersimpan](#model-tersimpan)) dan `reports/` (training_curve.png,
+confusion_matrix.png, walkforward_folds.png, class_report.txt). Training baru
+tidak pernah menimpa model lama; `models/LATEST` menunjuk ke yang terbaru.
 
 Yang dilakukan walk-forward di balik layar:
 
@@ -150,16 +153,17 @@ fold 3:  [======= train =======][val][purge][ test ]
 ```
 
 Scaler **dan** bobot model dilatih ulang dari nol di tiap fold, hanya dengan data
-sebelum blok ujinya. Prediksi dari semua blok uji disambung menjadi satu deret
-out-of-sample — itulah yang dipakai simulasi trading.
+sebelum blok ujinya. Model setiap fold **disimpan**, sehingga simulasi bisa
+memuatnya lagi dan memprediksi periode ujinya masing-masing.
 
-### 2) Simulasi trading
+### 2) Simulasi trading dengan model tersimpan
 
 ```bash
-python develop/simulate_trading.py                       # sinyal walk-forward OOS
-python develop/simulate_trading.py --signals model       # pakai model final
-python develop/simulate_trading.py --period all          # seluruh histori
-python develop/simulate_trading.py --start 2025-01-01 --end 2025-12-31
+python develop/simulate_trading.py                       # model fold, data historis (default)
+python develop/simulate_trading.py --mode forward        # model final, data SETELAH training
+python develop/simulate_trading.py --mode replay         # prediksi saat training (cepat)
+python develop/simulate_trading.py --model <nama_run>    # pilih model lain dari models/
+python develop/simulate_trading.py --start 2025-06-01 --end 2025-12-31
 python develop/simulate_trading.py --capital 5000 --threshold 0.55 --stop-loss-atr 1.5
 python develop/simulate_trading.py --no-short            # hanya posisi BUY
 python develop/simulate_trading.py --verbose             # cetak setiap transaksi
@@ -167,6 +171,46 @@ python develop/simulate_trading.py --verbose             # cetak setiap transaks
 
 Keluaran → `reports/trades.csv`, `equity_curve.png`, `exit_reasons.png`,
 `simulation_summary.json`.
+
+### Model tersimpan
+
+Setiap training menyimpan paket model lengkap yang bisa dipakai ulang kapan saja:
+
+```
+models/20261203_084015_BTCUSDT_1h_cnn_bigru/
+├── manifest.json          ringkasan: periode data, fold, threshold, hasil, ukuran file
+├── config.json            semua parameter (fitur, label, risiko)
+├── metrics.json           evaluasi lengkap
+├── reference_stats.json   baseline distribusi fitur (monitoring drift)
+├── wf_predictions.csv     prediksi out-of-sample yang dibuat saat training
+├── final/                 model final (dilatih seluruh data) + scaler
+│   └── member_0..2/       3 anggota ensemble CNN-BiGRU (.keras)
+└── folds/
+    └── fold_1..4/         model setiap fold + scaler + fold.json (periode & threshold)
+```
+
+| Mode simulasi | Model yang dimuat | Periode | Kenapa jujur |
+|---|---|---|---|
+| `walkforward` (default) | model setiap fold | periode test fold masing-masing | tiap model hanya memprediksi data yang belum pernah dilihatnya |
+| `forward` | model final | candle **setelah** data training berakhir | data benar-benar baru (paper trading) |
+| `replay` | – (membaca CSV) | sama dengan `walkforward` | cepat, tanpa TensorFlow |
+
+Mode `walkforward` mencocokkan prediksi model yang dimuat dengan prediksi saat
+training dan mencetak selisihnya. Selisih ≈ 0 membuktikan model yang
+disimulasikan sama persis dengan model yang dievaluasi.
+
+Mode `forward` akan menolak berjalan bila belum ada cukup candle baru setelah
+data training. Jalankan lagi setelah beberapa minggu untuk forward test yang
+sesungguhnya.
+
+```bash
+python -m shared.registry                                   # daftar model tersimpan
+python develop/deployment.py --model <nama_run>              # sinyal live dari model tertentu
+```
+
+Repo ini menyertakan satu model yang sudah dilatih di data BTC/USD asli
+(lihat `models/LATEST`), jadi simulasi bisa langsung dijalankan tanpa training.
+Model hasil training Anda sendiri tidak ikut ter-commit (diabaikan `.gitignore`).
 
 ### 3) Sinyal terkini & monitoring
 
@@ -258,7 +302,8 @@ dimasukkan kembali semuanya tertangkap.
 
 | Parameter | Default | Keterangan |
 |---|---|---|
-| `--signals` | `auto` | `walkforward` (prediksi OOS) atau `model` (model final) |
+| `--mode` | `walkforward` | `walkforward` (model fold), `forward` (model final, data baru), `replay` |
+| `--model` | `models/LATEST` | Nama run model tersimpan yang dipakai |
 | `--sizing` | `risk` | `risk` = rugi saat SL tetap; `fixed` = notional tetap |
 | `--risk-pct` | 0.01 | Risiko per posisi (1% ekuitas) |
 | `--threshold` | hasil kalibrasi | Paksa satu threshold untuk semua fold |
@@ -283,33 +328,36 @@ BTC turun dari ~94rb ke ~59rb. Modal 10.000 USDT, fee 0,04% + slippage 0,02%
 per sisi. Semua angka di bawah berasal dari prediksi yang tidak pernah dilihat
 model saat training.
 
-| | Versi lama | Versi baru, run 1 | Versi baru, run 2 (setelah audit bug) |
-|---|---|---|---|
-| ROI | −10,81% | +3,79% | +19,48% |
-| Sharpe Ratio | −1,12 | +0,35 | +1,23 |
-| Maximum Drawdown | −14,20% | −7,71% | −6,59% |
-| Jumlah posisi | 230 | 93 | 129 |
-| Profit factor | 0,80 | 1,09 | 1,33 |
-| SQN | – | −0,08 | 1,27 |
-| Fold untung | – | 2 dari 4 | 4 dari 4 |
-| Buy & Hold di periode sama | −29,70% | −29,70% | −29,40% |
+| | Versi lama | Run 1 | Run 2 | **Run 3 = model di repo** |
+|---|---|---|---|---|
+| ROI | −10,81% | +3,79% | +19,48% | **+12,61%** |
+| Sharpe Ratio | −1,12 | +0,35 | +1,23 | **+1,11** |
+| Maximum Drawdown | −14,20% | −7,71% | −6,59% | **−6,76%** |
+| Jumlah posisi | 230 | 93 | 129 | 78 |
+| Profit factor | 0,80 | 1,09 | 1,33 | 1,40 |
+| SQN | – | −0,08 | 1,27 | 1,04 |
+| Fold untung | – | 2 dari 4 | 4 dari 4 | 4 dari 4 |
+| Buy & Hold di periode sama | −29,70% | −29,70% | −29,40% | −28,98% |
 
-Per fold, run 2 (strategi vs buy & hold): +2,98% vs +35,82% · +12,47% vs −18,28% ·
-+0,74% vs −36,11% · +2,39% vs −0,55%.
+Run 1 dan 2 memakai file CSV lokal; run 3 dilatih dengan `--source bitstamp`
+dan disimpan di `models/` sehingga bisa disimulasikan ulang di komputer mana
+pun. Hasil run 3 di atas dihasilkan oleh **model yang dimuat dari disk**:
+prediksi ke-15.339 candle cocok dengan prediksi saat training (selisih maks
+1,1×10⁻¹⁶). Per fold (strategi vs buy & hold): +5,55% vs +37,60% ·
++5,48% vs −18,51% · +0,37% vs −36,26% · +0,78% vs −0,74%.
 
 ![ROI per fold](docs/img/walkforward_folds_btc_2025_2026.png)
 ![Kurva ekuitas](docs/img/equity_curve_btc_2025_2026.png)
 
 **Cara membaca hasil ini dengan jujur:**
 
-* **Variasi antar-run lebih besar daripada edge-nya.** Input run 1 dan run 2
-  hampir identik (selisihnya 6 candle volume 0 dan presisi angka), tetapi ROI
-  berbeda 5× (+3,8% vs +19,5%). Satu angka backtest tidak bisa dipercaya
+* **Variasi antar-run lebih besar daripada edge-nya.** Ketiga run memakai data
+  dan metode yang praktis sama, tetapi ROI-nya +3,8%, +19,5%, dan +12,6%. Satu angka backtest tidak bisa dipercaya
   sendirian. Sebelum mempercayai model, jalankan beberapa seed dan lihat
   sebarannya:
   `for s in 1 2 3 4 5; do python model_building/train_model.py --source bitstamp --days 2162 --n-folds 4 --seed $s && python develop/simulate_trading.py | grep "ROI  "; done`
-* Yang **konsisten** di kedua run: hasil positif, drawdown kecil (−6,6% s.d.
-  −7,7%) saat BTC jatuh −55,8% dari puncaknya, agen hanya di pasar 5–8% waktu,
+* Yang **konsisten** di ketiga run: hasil positif, drawdown kecil (−6,6% s.d.
+  −7,7%) saat BTC jatuh −55,8% dari puncaknya, agen hanya di pasar 4–8% waktu,
   dan jauh lebih baik daripada versi lama.
 * Model lama terlihat lebih "akurat" (balanced accuracy 0,41) tetapi edge
   arahnya nol: ia pintar menebak kapan pasar *diam*, bukan *ke mana* pasar
@@ -319,7 +367,13 @@ Per fold, run 2 (strategi vs buy & hold): +2,98% vs +35,82% · +12,47% vs −18,
   menciptakan edge — edge harus datang dari model.
 * Ini belum layak untuk modal sungguhan. Perlakukan sebagai titik awal riset.
 
-Reproduksi (butuh ~35 menit di 2 CPU, lebih cepat di mesin dengan GPU/CPU lebih banyak):
+Simulasikan ulang model run 3 yang ada di repo (tanpa training, beberapa menit):
+
+```bash
+python develop/simulate_trading.py          # memuat models/LATEST
+```
+
+Latih model baru dengan pengaturan yang sama (~35 menit di 2 CPU):
 
 ```bash
 python model_building/train_model.py --source bitstamp --days 2162 --n-folds 4

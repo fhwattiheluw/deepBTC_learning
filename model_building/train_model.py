@@ -30,10 +30,10 @@ Contoh pemakaian
 
 Keluaran
 --------
-    artifacts/  model.keras|model.joblib, scaler.joblib, config.json,
-                metrics.json, reference_stats.json,
-                wf_predictions.csv  <- prediksi out-of-sample tiap fold,
-                                       dipakai langsung oleh simulasi trading
+    models/<run>/  final/ (model final + scaler), folds/fold_k/ (model tiap
+                   fold + scaler + threshold), config.json, metrics.json,
+                   manifest.json, reference_stats.json, wf_predictions.csv
+    models/LATEST  nama run terbaru, dipakai otomatis oleh simulasi & live
     reports/    training_curve.png, confusion_matrix.png,
                 walkforward_folds.png, class_report.txt
 ===============================================================================
@@ -61,9 +61,10 @@ from sklearn.metrics import (accuracy_score, balanced_accuracy_score,
                              f1_score, roc_auc_score)
 
 from shared import viz
-from shared.config import (ARTIFACT_DIR, REPORT_DIR, CLASS_NAMES, Config,
+from shared.config import (REPORT_DIR, CLASS_NAMES, Config,
                            CLASS_LONG, CLASS_SHORT, dump_json)
 from shared.drift import build_reference
+from shared.registry import new_run_dir, set_latest, write_manifest
 from model_building.data_collection import collect
 from model_building.features import build_features, prepare_dataset, prepare_fold
 from model_building.model_dnn import DNNEnsemble, resolve_backend, needs_sequence
@@ -318,12 +319,6 @@ def main() -> None:
     print(" PIPELINE PELATIHAN MODEL DEEP LEARNING — BTC")
     print("=" * 72)
 
-    # prediksi walk-forward dari training SEBELUMNYA harus dihapus: bila run ini
-    # memakai --validation holdout (atau gagal di tengah jalan), simulasi
-    # --signals auto akan diam-diam memakai prediksi model lama
-    stale = ARTIFACT_DIR / "wf_predictions.csv"
-    if stale.exists():
-        stale.unlink()
 
     # ---------------- TAHAP 1 ----------------
     df_raw = collect(cfg, use_cache=not a.no_cache)
@@ -351,13 +346,19 @@ def main() -> None:
 
     oos, fold_info, fold_summary = None, [], {}
 
+    # setiap training disimpan di folder run baru -> model lama tidak tertimpa;
+    # models/LATEST baru diperbarui setelah semua berhasil disimpan
+    run_dir = new_run_dir(cfg)
+    print(f"\n   folder model : {run_dir.relative_to(run_dir.parent.parent)}")
+
     # ---------------- TAHAP 3 + 4 ----------------
     if cfg.validation == "walkforward":
         print(f"\n[3/5] Deep Neural Network — arsitektur {cfg.arch.upper()} "
               f"(backend={backend})")
         print(f"[4/5] Walk-Forward Validation — {cfg.n_folds} fold, "
               f"skema {cfg.wf_scheme}, purge {cfg.horizon} bar")
-        oos, fold_info = run_walk_forward(df_feat, feature_cols, cfg, verbose=True)
+        oos, fold_info = run_walk_forward(df_feat, feature_cols, cfg, verbose=True,
+                                          save_dir=run_dir / "folds")
         fold_summary = summarize_folds(fold_info)
 
         print(f"\n   --- RINGKASAN ANTAR FOLD ---")
@@ -387,8 +388,7 @@ def main() -> None:
         res_oos = evaluate_predictions(oos, "walk-forward OOS gabungan")
         print_eval(res_oos)
 
-        oos_path = ARTIFACT_DIR / "wf_predictions.csv"
-        oos.to_csv(oos_path, index=False)
+        oos.to_csv(run_dir / "wf_predictions.csv", index=False)
         plot_confusion(res_oos["confusion_matrix"],
                        REPORT_DIR / "confusion_matrix.png",
                        "Confusion matrix — prediksi out-of-sample walk-forward")
@@ -435,10 +435,10 @@ def main() -> None:
     plot_training_curve(model.history, REPORT_DIR / "training_curve.png")
 
     # ---------------- TAHAP 5 ----------------
-    print("\n[5/5] Deployment & Monitoring — menyimpan artifact ...")
-    model.save(ARTIFACT_DIR)
-    joblib.dump(ds.scaler, ARTIFACT_DIR / "scaler.joblib")
-    cfg.save(ARTIFACT_DIR / "config.json")
+    print("\n[5/5] Deployment & Monitoring — menyimpan model ...")
+    model.save(run_dir / "final")
+    joblib.dump(ds.scaler, run_dir / "final" / "scaler.joblib")
+    cfg.save(run_dir / "config.json")
 
     metrics = {
         "trained_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -457,16 +457,44 @@ def main() -> None:
         # dipakai simulasi agar hanya memakai periode out-of-sample
         "test_start_timestamp": test_start,
     }
-    dump_json(ARTIFACT_DIR / "metrics.json", metrics)
-    build_reference(ds, cfg, ARTIFACT_DIR / "reference_stats.json")
+    dump_json(run_dir / "metrics.json", metrics)
+    build_reference(ds, cfg, run_dir / "reference_stats.json")
 
-    print(f"   model & scaler  -> {ARTIFACT_DIR}")
+    manifest = {
+        "run_id": run_dir.name,
+        "created_utc": metrics["trained_at_utc"],
+        "symbol": cfg.symbol, "interval": cfg.interval,
+        "source": cfg.source, "data_source_used": data_source,
+        # data mentah yang dipakai: fitur butuh histori sejak data_start, dan
+        # label model final menyentuh harga sampai data_end -> forward test
+        # yang jujur hanya boleh dimulai SETELAH data_end
+        "data_start": str(df_raw["timestamp"].iloc[0]),
+        "data_end": str(df_raw["timestamp"].iloc[-1]),
+        "arch": cfg.arch, "backend": backend, "ensemble": cfg.ensemble,
+        "lookback": cfg.lookback, "n_features": len(feature_cols),
+        "label": {"mode": cfg.label_mode, "horizon": cfg.horizon,
+                  "tp_atr": cfg.take_profit_atr, "sl_atr": cfg.stop_loss_atr},
+        "validation_scheme": cfg.validation,
+        "walkforward_summary": fold_summary,
+        "folds": [{k: r[k] for k in ("fold", "test_mulai", "test_akhir", "threshold",
+                                     "test_trades", "test_roi_pct", "test_sharpe",
+                                     "test_max_dd_pct", "buy_hold_pct")}
+                  for r in fold_info],
+        "final": {"threshold_live": cfg.prob_threshold,
+                  "trained_until": str(df_feat["timestamp"].iloc[-1])},
+        "holdout_test_start": test_start if cfg.validation != "walkforward" else None,
+    }
+    write_manifest(run_dir, manifest)
+    set_latest(run_dir)
+
+    print(f"   model tersimpan -> {run_dir}  ({manifest['size_mb']} MB)")
+    if fold_info:
+        print(f"                      final/ + {len(fold_info)} model fold di folds/")
+    print(f"   models/LATEST   -> {run_dir.name}")
     print(f"   grafik & laporan-> {REPORT_DIR}")
-    if oos is not None:
-        print(f"   prediksi OOS    -> {ARTIFACT_DIR/'wf_predictions.csv'} "
-              f"({len(oos)} bar)")
-    print("\nSelesai. Lanjut ke simulasi trading:")
-    print("   python develop/simulate_trading.py")
+    print("\nSelesai. Simulasi memakai model tersimpan ini:")
+    print("   python develop/simulate_trading.py               # model fold, data historis")
+    print("   python develop/simulate_trading.py --mode forward  # model final, data baru")
     print("=" * 72)
 
 

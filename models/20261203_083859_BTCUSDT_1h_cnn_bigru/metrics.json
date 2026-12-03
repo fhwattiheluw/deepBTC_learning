@@ -1,0 +1,388 @@
+{
+  "trained_at_utc": "2026-12-03T09:12:08+00:00",
+  "data_source": "bitstamp",
+  "symbol": "BTCUSDT",
+  "interval": "1h",
+  "period_start": "2021-01-31 08:00:00+00:00",
+  "period_end": "2026-12-01 17:00:00+00:00",
+  "n_features": 50,
+  "input_dim": 2400,
+  "backend": "keras",
+  "arch": "cnn_bigru",
+  "validation_scheme": "walkforward",
+  "python": "3.13.18",
+  "walkforward_summary": {
+    "n_folds": 4,
+    "accuracy_mean": 0.4256,
+    "accuracy_std": 0.0139,
+    "accuracy_min": 0.4124,
+    "accuracy_max": 0.4473,
+    "balanced_accuracy_mean": 0.42,
+    "f1_macro_mean": 0.4175,
+    "stabil": true,
+    "fold_profit": 4,
+    "fold_trading_aktif": 4,
+    "threshold_median": 0.475
+  },
+  "walkforward_folds": [
+    {
+      "fold": 1,
+      "train_bars": 30378,
+      "test_bars": 3834,
+      "test_mulai": "2025-03-02 15:00:00+00:00",
+      "test_akhir": "2025-08-09 08:00:00+00:00",
+      "accuracy": 0.4144,
+      "balanced_accuracy": 0.3999,
+      "f1_macro": 0.3976,
+      "threshold": 0.45,
+      "trading_aktif": true,
+      "kalibrasi": [
+        {
+          "threshold": 0.4,
+          "trades": 62,
+          "sqn": 0.593,
+          "roi_pct": 3.57,
+          "max_dd_pct": -9.16
+        },
+        {
+          "threshold": 0.45,
+          "trades": 32,
+          "sqn": 0.892,
+          "roi_pct": 6.35,
+          "max_dd_pct": -9.34
+        },
+        {
+          "threshold": 0.5,
+          "trades": 7,
+          "sqn": 0.202,
+          "roi_pct": 1.0,
+          "max_dd_pct": -2.87
+        },
+        {
+          "threshold": 0.55,
+          "trades": 5,
+          "sqn": 0.692,
+          "roi_pct": 2.17,
+          "max_dd_pct": -2.1
+        },
+        {
+          "threshold": 0.6,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        },
+        {
+          "threshold": 0.65,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        },
+        {
+          "threshold": 0.7,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        }
+      ],
+      "test_trades": 15,
+      "test_roi_pct": 5.55,
+      "test_sharpe": 2.034,
+      "test_max_dd_pct": -2.19,
+      "buy_hold_pct": 37.6
+    },
+    {
+      "fold": 2,
+      "train_bars": 33637,
+      "test_bars": 3834,
+      "test_mulai": "2025-08-09 09:00:00+00:00",
+      "test_akhir": "2026-01-16 02:00:00+00:00",
+      "accuracy": 0.4473,
+      "balanced_accuracy": 0.4434,
+      "f1_macro": 0.4402,
+      "threshold": 0.45,
+      "trading_aktif": true,
+      "kalibrasi": [
+        {
+          "threshold": 0.4,
+          "trades": 92,
+          "sqn": 0.473,
+          "roi_pct": 3.69,
+          "max_dd_pct": -7.65
+        },
+        {
+          "threshold": 0.45,
+          "trades": 33,
+          "sqn": 1.164,
+          "roi_pct": 7.81,
+          "max_dd_pct": -4.5
+        },
+        {
+          "threshold": 0.5,
+          "trades": 10,
+          "sqn": 0.818,
+          "roi_pct": 2.95,
+          "max_dd_pct": -2.42
+        },
+        {
+          "threshold": 0.55,
+          "trades": 3,
+          "sqn": 0.799,
+          "roi_pct": 1.07,
+          "max_dd_pct": -1.39
+        },
+        {
+          "threshold": 0.6,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        },
+        {
+          "threshold": 0.65,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        },
+        {
+          "threshold": 0.7,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        }
+      ],
+      "test_trades": 52,
+      "test_roi_pct": 5.48,
+      "test_sharpe": 1.247,
+      "test_max_dd_pct": -6.76,
+      "buy_hold_pct": -18.51
+    },
+    {
+      "fold": 3,
+      "train_bars": 36896,
+      "test_bars": 3834,
+      "test_mulai": "2026-01-16 03:00:00+00:00",
+      "test_akhir": "2026-06-24 20:00:00+00:00",
+      "accuracy": 0.4124,
+      "balanced_accuracy": 0.4068,
+      "f1_macro": 0.4076,
+      "threshold": 0.55,
+      "trading_aktif": true,
+      "kalibrasi": [
+        {
+          "threshold": 0.4,
+          "trades": 128,
+          "sqn": -0.263,
+          "roi_pct": -2.91,
+          "max_dd_pct": -11.03
+        },
+        {
+          "threshold": 0.45,
+          "trades": 81,
+          "sqn": 0.284,
+          "roi_pct": 3.03,
+          "max_dd_pct": -6.88
+        },
+        {
+          "threshold": 0.5,
+          "trades": 34,
+          "sqn": 0.679,
+          "roi_pct": 2.98,
+          "max_dd_pct": -5.25
+        },
+        {
+          "threshold": 0.55,
+          "trades": 13,
+          "sqn": 1.54,
+          "roi_pct": 5.78,
+          "max_dd_pct": -1.97
+        },
+        {
+          "threshold": 0.6,
+          "trades": 5,
+          "sqn": 1.043,
+          "roi_pct": 2.26,
+          "max_dd_pct": -0.97
+        },
+        {
+          "threshold": 0.65,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        },
+        {
+          "threshold": 0.7,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        }
+      ],
+      "test_trades": 2,
+      "test_roi_pct": 0.37,
+      "test_sharpe": 0.357,
+      "test_max_dd_pct": -0.98,
+      "buy_hold_pct": -36.26
+    },
+    {
+      "fold": 4,
+      "train_bars": 40155,
+      "test_bars": 3837,
+      "test_mulai": "2026-06-24 21:00:00+00:00",
+      "test_akhir": "2026-12-01 17:00:00+00:00",
+      "accuracy": 0.4282,
+      "balanced_accuracy": 0.4299,
+      "f1_macro": 0.4245,
+      "threshold": 0.5,
+      "trading_aktif": true,
+      "kalibrasi": [
+        {
+          "threshold": 0.4,
+          "trades": 88,
+          "sqn": 0.251,
+          "roi_pct": 5.63,
+          "max_dd_pct": -7.02
+        },
+        {
+          "threshold": 0.45,
+          "trades": 55,
+          "sqn": 0.08,
+          "roi_pct": 2.25,
+          "max_dd_pct": -4.97
+        },
+        {
+          "threshold": 0.5,
+          "trades": 12,
+          "sqn": 0.86,
+          "roi_pct": 2.96,
+          "max_dd_pct": -1.39
+        },
+        {
+          "threshold": 0.55,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        },
+        {
+          "threshold": 0.6,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        },
+        {
+          "threshold": 0.65,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        },
+        {
+          "threshold": 0.7,
+          "trades": 0,
+          "sqn": 0.0,
+          "roi_pct": 0.0,
+          "max_dd_pct": 0.0
+        }
+      ],
+      "test_trades": 9,
+      "test_roi_pct": 0.78,
+      "test_sharpe": 0.592,
+      "test_max_dd_pct": -1.42,
+      "buy_hold_pct": -0.74
+    }
+  ],
+  "validation": {
+    "split": "validasi model final",
+    "n": 7622,
+    "accuracy": 0.4153765415901338,
+    "balanced_accuracy": 0.42195062787038334,
+    "f1_macro": 0.41436598954193865,
+    "roc_auc_ovr": 0.6313292046983987,
+    "confusion_matrix": [
+      [
+        845,
+        506,
+        1202
+      ],
+      [
+        668,
+        1250,
+        1087
+      ],
+      [
+        651,
+        342,
+        1071
+      ]
+    ],
+    "signal_economics": {
+      "SELL/SHORT": {
+        "n_prediksi": 2164,
+        "mean_fwd_return_pct": -0.27390788397806476,
+        "hit_rate_arah_pct": 55.08317929759704
+      },
+      "FLAT/HOLD": {
+        "n_prediksi": 2098,
+        "mean_fwd_return_pct": -0.06641518908183443,
+        "hit_rate_arah_pct": null
+      },
+      "BUY/LONG": {
+        "n_prediksi": 3360,
+        "mean_fwd_return_pct": -0.10918097424087009,
+        "hit_rate_arah_pct": 48.92857142857142
+      }
+    },
+    "signal_edge_pct": 0.16472690973719467
+  },
+  "test": {
+    "split": "walk-forward OOS gabungan",
+    "n": 15339,
+    "accuracy": 0.4255818501858009,
+    "balanced_accuracy": 0.42258902013296423,
+    "f1_macro": 0.42035264053110594,
+    "roc_auc_ovr": 0.6281122943491844,
+    "confusion_matrix": [
+      [
+        1586,
+        1188,
+        2047
+      ],
+      [
+        1262,
+        2882,
+        1958
+      ],
+      [
+        1428,
+        928,
+        2060
+      ]
+    ],
+    "signal_economics": {
+      "SELL/SHORT": {
+        "n_prediksi": 4276,
+        "mean_fwd_return_pct": -0.12205241928487257,
+        "hit_rate_arah_pct": null
+      },
+      "FLAT/HOLD": {
+        "n_prediksi": 4998,
+        "mean_fwd_return_pct": -0.02118654538194635,
+        "hit_rate_arah_pct": null
+      },
+      "BUY/LONG": {
+        "n_prediksi": 6065,
+        "mean_fwd_return_pct": -0.06889070746237114,
+        "hit_rate_arah_pct": null
+      }
+    },
+    "signal_edge_pct": 0.05316171182250143
+  },
+  "test_start_timestamp": "2025-03-02 15:00:00+00:00"
+}

@@ -32,6 +32,7 @@ import pandas as pd
 from shared.config import (ARTIFACT_DIR, LOG_DIR, CLASS_NAMES, CLASS_LONG,
                            CLASS_SHORT, Config, json_safe)
 from shared.drift import check_drift, load_reference
+from shared.registry import resolve
 
 PRED_LOG = LOG_DIR / "predictions.csv"
 DRIFT_LOG = LOG_DIR / "drift_history.csv"
@@ -141,12 +142,16 @@ def main() -> None:
     ap.add_argument("--top", type=int, default=10, help="tampilkan n fitur ter-drift")
     ap.add_argument("--source", default=None,
                     choices=["auto", "binance", "yahoo", "bitstamp"])
+    ap.add_argument("--model", default=None,
+                    help="nama run di models/ (default: models/LATEST)")
     a = ap.parse_args()
 
     if not (a.check or a.performance):
         a.check = True
 
-    cfg = Config.load(ARTIFACT_DIR / "config.json")
+    run_dir = resolve(a.model)
+    print(f"model: {run_dir.name}")
+    cfg = Config.load(run_dir / "config.json")
     if a.source or cfg.source in ("csv", "synthetic"):
         cfg.source = a.source or "auto"
 
@@ -154,7 +159,7 @@ def main() -> None:
         from model_building.data_collection import collect
         from model_building.features import build_features
 
-        ref = load_reference()
+        ref = load_reference(run_dir / "reference_stats.json")
         df_raw = collect(cfg, use_cache=False, verbose=True)
         df_feat, _ = build_features(df_raw, cfg)
         rep = check_drift(df_feat, ref, cfg, tail_rows=a.tail)

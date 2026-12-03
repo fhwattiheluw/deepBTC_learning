@@ -392,13 +392,15 @@ def prepare_fold(df_feat: pd.DataFrame, feature_cols: list[str], cfg: Config,
 
 
 def transform_live(df_feat: pd.DataFrame, feature_cols: list[str],
-                   scaler: StandardScaler, cfg: Config,
-                   flatten: bool = True) -> tuple[np.ndarray, np.ndarray]:
+                   scaler: StandardScaler, cfg: Config, flatten: bool = True,
+                   rows: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """
-    Untuk inference/simulasi: ubah seluruh df_feat menjadi X + indeks barisnya.
-    Memakai scaler hasil training (tidak di-fit ulang).
+    Untuk inference/simulasi: ubah df_feat menjadi X + indeks baris tiap sampel.
+    Memakai scaler hasil training (tidak di-fit ulang). `rows` (mask boolean
+    sepanjang df_feat) membatasi sampel ke baris tertentu, mis. satu periode fold.
     """
     scaled = scaler.transform(df_feat[feature_cols].to_numpy(dtype="float64")).astype("float32")
     X = make_windows(scaled, cfg.lookback)
     end_idx = np.arange(cfg.lookback - 1, len(df_feat))
-    return _take(X, np.ones(len(X), dtype=bool), not flatten), end_idx
+    mask = np.ones(len(end_idx), dtype=bool) if rows is None else np.asarray(rows)[end_idx]
+    return _take(X, mask, not flatten), end_idx[mask]

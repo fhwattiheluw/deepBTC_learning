@@ -34,28 +34,97 @@ import numpy as np
 import pandas as pd
 
 from shared.backtest import decide, position_size
-from shared.config import ARTIFACT_DIR, CLASS_NAMES, Config, json_safe
+from shared.config import CLASS_NAMES, Config, json_safe
 from model_building.features import build_features, transform_live
 from model_building.model_dnn import DNNEnsemble, needs_sequence
+from model_building.walk_forward import FRAME_COLS
+from shared.registry import final_dir, fold_dirs, read_manifest, resolve
 from develop.monitoring import log_prediction
 
 
 # ======================================================================
-def load_bundle(artifact_dir: Path | str = ARTIFACT_DIR) -> dict:
-    """Muat model, scaler, dan konfigurasi hasil training."""
-    artifact_dir = Path(artifact_dir)
-    cfg_path = artifact_dir / "config.json"
-    if not cfg_path.exists():
-        raise FileNotFoundError(
-            f"{cfg_path} tidak ditemukan. Jalankan 'python model_building/train_model.py' lebih dulu.")
-    cfg = Config.load(cfg_path)
-    model = DNNEnsemble.load(artifact_dir, cfg)
-    scaler = joblib.load(artifact_dir / "scaler.joblib")
+def load_bundle(model: str | Path | None = None) -> dict:
+    """
+    Muat model tersimpan: model final + scaler + konfigurasi + metrik.
+    `model` = nama run di models/, path folder, atau None (models/LATEST).
+    """
+    run_dir = resolve(model)
+    cfg = Config.load(run_dir / "config.json")
+    fdir = final_dir(run_dir)
+    ens = DNNEnsemble.load(fdir, cfg)
+    scaler = joblib.load(fdir / "scaler.joblib")
     meta = {}
-    mp = artifact_dir / "metrics.json"
+    mp = run_dir / "metrics.json"
     if mp.exists():
         meta = json.loads(mp.read_text(encoding="utf-8"))
-    return {"cfg": cfg, "model": model, "scaler": scaler, "metrics": meta}
+    return {"cfg": cfg, "model": ens, "scaler": scaler, "metrics": meta,
+            "run_dir": run_dir, "manifest": read_manifest(run_dir)}
+
+
+def predict_folds(bundle: dict, df_raw: pd.DataFrame,
+                  verbose: bool = True) -> pd.DataFrame:
+    """
+    Prediksi ulang periode test setiap fold memakai MODEL FOLD YANG TERSIMPAN.
+
+    Tiap fold memuat model + scaler-nya sendiri dari models/<run>/folds/fold_k/
+    dan hanya memprediksi periode test fold itu — periode yang tidak pernah
+    dilihat model tersebut saat training. Hasilnya setara prediksi walk-forward
+    saat training, tetapi dihasilkan oleh model yang dimuat dari disk.
+    """
+    cfg: Config = bundle["cfg"]
+    folds = fold_dirs(bundle["run_dir"])
+    if not folds:
+        raise FileNotFoundError(
+            f"{bundle['run_dir'].name} tidak punya model fold (training holdout "
+            f"atau format lama). Pakai --mode forward atau latih ulang.")
+    df_feat, _ = build_features(df_raw, cfg, keep_unlabeled=True)
+    ts = pd.to_datetime(df_feat["timestamp"], utc=True)
+    frames = []
+    for fdir in folds:
+        info = json.loads((fdir / "fold.json").read_text(encoding="utf-8"))
+        t0, t1 = (pd.Timestamp(x) for x in info["test"])
+        rows = ((ts >= t0) & (ts <= t1)).to_numpy()
+        if not rows.any():
+            print(f"   [warn] {fdir.name}: periode test {t0} -> {t1} tidak ada di data")
+            continue
+        ens = DNNEnsemble.load(fdir, cfg)
+        scaler = joblib.load(fdir / "scaler.joblib")
+        X, idx = transform_live(df_feat, cfg.feature_cols, scaler, cfg,
+                                flatten=not needs_sequence(ens.arch, ens.backend), rows=rows)
+        block = df_feat.iloc[idx][FRAME_COLS].copy().reset_index(drop=True)
+        proba = ens.predict_proba(X)
+        block["p_short"], block["p_flat"], block["p_long"] = proba[:, 0], proba[:, 1], proba[:, 2]
+        block["pred_label"] = proba.argmax(axis=1)
+        block["confidence"] = proba.max(axis=1)
+        block["threshold"] = info["threshold"]
+        block["fold"] = info["fold"]
+        frames.append(block)
+        if verbose:
+            thr = info["threshold"]
+            print(f"   {fdir.name}: {len(ens.members)} model dimuat | test "
+                  f"{str(t0)[:10]} -> {str(t1)[:10]} ({len(block)} candle) | threshold "
+                  f"{thr:.2f}" if thr <= 1 else f"   {fdir.name}: tidak trading (tanpa edge)")
+    return pd.concat(frames, ignore_index=True).sort_values("timestamp").reset_index(drop=True)
+
+
+def verify_against_training(pred: pd.DataFrame, run_dir: Path) -> dict | None:
+    """
+    Bandingkan prediksi model yang dimuat dari disk dengan prediksi yang dibuat
+    saat training (wf_predictions.csv). Selisih ~0 membuktikan model yang
+    disimulasikan = model yang dievaluasi saat training.
+    """
+    ref_path = Path(run_dir) / "wf_predictions.csv"
+    if not ref_path.exists():
+        return None
+    ref = pd.read_csv(ref_path)
+    ref["timestamp"] = pd.to_datetime(ref["timestamp"], utc=True)
+    m = pred.merge(ref, on="timestamp", suffixes=("", "_train"))
+    if m.empty:
+        return {"n": 0}
+    cols = ["p_short", "p_flat", "p_long"]
+    diff = np.abs(m[cols].to_numpy() - m[[c + "_train" for c in cols]].to_numpy())
+    return {"n": int(len(m)), "max_abs_diff": float(diff.max()),
+            "label_sama_pct": float((m["pred_label"] == m["pred_label_train"]).mean() * 100)}
 
 
 def predict_frame(bundle: dict, df_raw: pd.DataFrame) -> pd.DataFrame:
@@ -158,11 +227,15 @@ def main() -> None:
                          "kecuali csv/synthetic -> auto)")
     ap.add_argument("--equity", type=float, default=None,
                     help="ekuitas akun Anda (USDT) untuk menghitung ukuran posisi")
+    ap.add_argument("--model", default=None,
+                    help="nama run di models/ (default: models/LATEST)")
     a = ap.parse_args()
 
     from model_building.data_collection import collect
 
-    bundle = load_bundle()
+    bundle = load_bundle(a.model)
+    if not a.json:
+        print(f"   model    : {bundle['run_dir'].name}")
     cfg: Config = bundle["cfg"]
     trained_src = cfg.source
     # training dari CSV/sintetis tidak boleh dipakai sebagai sumber sinyal live

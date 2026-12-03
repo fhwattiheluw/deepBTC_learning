@@ -1,0 +1,5 @@
+{
+  "n_members": 3,
+  "arch": "cnn_bigru",
+  "backend": "keras"
+}

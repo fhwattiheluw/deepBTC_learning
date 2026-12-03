@@ -278,3 +278,44 @@ def test_ensemble_save_load_roundtrip(tmp_path):
     m2 = DNNEnsemble.load(tmp_path, cfg)
     assert len(m2.members) == 2
     np.testing.assert_allclose(m.predict_proba(X), m2.predict_proba(X))
+
+
+# ====================================================== model tersimpan
+def test_saved_fold_models_reproduce_training_predictions(tmp_path):
+    """Model yang dimuat dari disk harus memberi prediksi identik dengan saat training."""
+    from develop.deployment import predict_folds, verify_against_training
+    from model_building.walk_forward import run_walk_forward
+
+    cfg = Config(backend="sklearn", arch="mlp", ensemble=1, epochs=3, hidden_units=(8,),
+                 n_folds=2, lookback=8, horizon=6, patience=2)
+    df_raw = synthetic(120)
+    df_feat, cols = build_features(df_raw, cfg)
+    cfg.feature_cols = cols
+    oos, info = run_walk_forward(df_feat, cols, cfg, verbose=False, save_dir=tmp_path / "folds")
+    oos.to_csv(tmp_path / "wf_predictions.csv", index=False)
+
+    for k in (1, 2):
+        d = tmp_path / "folds" / f"fold_{k}"
+        assert (d / "scaler.joblib").exists() and (d / "fold.json").exists()
+        assert (d / "ensemble_meta.json").exists()
+
+    pred = predict_folds({"cfg": cfg, "run_dir": tmp_path}, df_raw, verbose=False)
+    chk = verify_against_training(pred, tmp_path)
+    assert chk["n"] == len(oos)
+    assert chk["max_abs_diff"] < 1e-9
+    np.testing.assert_array_equal(pred["threshold"].to_numpy(), oos["threshold"].to_numpy())
+
+
+def test_registry_resolves_explicit_run_and_legacy_layout(tmp_path):
+    from shared.registry import final_dir, resolve
+    run = tmp_path / "run_a"
+    (run / "final").mkdir(parents=True)
+    Config().save(run / "config.json")
+    assert resolve(run) == run.resolve()
+    assert final_dir(run) == run / "final"
+    legacy = tmp_path / "artifacts_lama"
+    legacy.mkdir()
+    Config().save(legacy / "config.json")
+    assert final_dir(legacy) == legacy                 # format lama: model di root
+    with pytest.raises(FileNotFoundError):
+        resolve(tmp_path / "tidak_ada")

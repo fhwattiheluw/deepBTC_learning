@@ -30,7 +30,7 @@ Manajemen risiko ala trader profesional:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, fields
 
 import numpy as np
 import pandas as pd
@@ -297,7 +297,8 @@ class Backtester:
 # ======================================================================
 def compute_stats(bt: Backtester, pred: pd.DataFrame) -> tuple[dict, pd.DataFrame, pd.DataFrame]:
     cfg = bt.cfg
-    trades = pd.DataFrame([asdict(t) for t in bt.trades])
+    trades = pd.DataFrame([asdict(t) for t in bt.trades],
+                          columns=[f.name for f in fields(Trade)])
     curve = pd.DataFrame(bt.curve)
     cap0, cap1 = cfg.initial_capital, bt.equity
     net = cap1 - cap0

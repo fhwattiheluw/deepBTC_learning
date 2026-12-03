@@ -210,17 +210,21 @@ class DNNModel:
             self.model = self._build_keras()
             if verbose:
                 self.model.summary()
+            # monitor harus sama dengan data yang benar-benar tersedia; bila val
+            # kosong tetapi monitor="val_loss", early stopping tidak pernah aktif
+            has_val = X_val is not None and len(X_val) > 0
+            monitor = "val_loss" if has_val else "loss"
             cbs = [
                 keras.callbacks.EarlyStopping(
-                    monitor="val_loss" if X_val is not None else "loss",
-                    patience=self.cfg.patience, restore_best_weights=True),
+                    monitor=monitor, patience=self.cfg.patience,
+                    restore_best_weights=True),
                 keras.callbacks.ReduceLROnPlateau(
-                    monitor="val_loss" if X_val is not None else "loss",
-                    factor=0.5, patience=max(self.cfg.patience // 3, 2), min_lr=1e-6),
+                    monitor=monitor, factor=0.5,
+                    patience=max(self.cfg.patience // 3, 2), min_lr=1e-6),
             ]
             hist = self.model.fit(
                 X_train, y_train,
-                validation_data=(X_val, y_val) if X_val is not None and len(X_val) else None,
+                validation_data=(X_val, y_val) if has_val else None,
                 epochs=self.cfg.epochs, batch_size=self.cfg.batch_size,
                 class_weight=class_weights(y_train), callbacks=cbs,
                 shuffle=True, verbose=2 if verbose else 0,

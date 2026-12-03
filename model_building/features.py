@@ -5,7 +5,8 @@ Mengubah OHLCV mentah menjadi matriks fitur ternormalisasi + label 3 kelas.
 
 Prinsip anti-kebocoran data (data leakage) yang diterapkan:
   * Semua indikator hanya memakai informasi masa lalu (rolling/ewm, tanpa center).
-  * Label dibuat dari return MASA DEPAN (horizon bar), lalu baris terakhir dibuang.
+  * Label dibuat dari harga MASA DEPAN (triple-barrier dalam `horizon` bar),
+    lalu baris yang jendela masa depannya belum lengkap dibuang.
   * Split kronologis (bukan acak) + purge gap sebesar `horizon` antar split,
     sehingga window train tidak pernah tumpang tindih dengan label test.
   * StandardScaler di-fit HANYA pada data train.
@@ -131,7 +132,9 @@ def triple_barrier_labels(df: pd.DataFrame, atr: pd.Series, cfg: Config) -> np.n
     label = np.full(n, CLASS_FLAT, dtype="int64")
     label[long_state == 1] = CLASS_LONG
     label[short_state == 1] = CLASS_SHORT
-    label[n - H - 1:] = -1                       # jendela tidak lengkap
+    # candle t butuh candle t+1 .. t+H; t >= n-H jendelanya belum lengkap
+    # (kecuali barrier sudah tersentuh, tetapi tetap dibuang demi konsistensi)
+    label[max(n - H, 0):] = -1
     return label
 
 
@@ -268,11 +271,21 @@ def build_features(df: pd.DataFrame, cfg: Config,
 # Windowing & split
 # ======================================================================
 def make_windows(values: np.ndarray, lookback: int) -> np.ndarray:
-    """(n, f) -> (n-lookback+1, lookback, f) memakai sliding window."""
+    """(n, f) -> (n-lookback+1, lookback, f) memakai sliding window (VIEW, tanpa salin)."""
     if lookback <= 1:
         return values[:, None, :]
     win = np.lib.stride_tricks.sliding_window_view(values, lookback, axis=0)
     return np.transpose(win, (0, 2, 1))          # (N, lookback, f)
+
+
+def _take(windows: np.ndarray, mask: np.ndarray, sequence: bool) -> np.ndarray:
+    """
+    Ambil sampel terpilih dari view window, lalu (bila perlu) ratakan.
+    Urutan ini penting: meratakan seluruh view dulu akan menyalin SEMUA window
+    (51k x 2400 x 8 byte = ~1 GB untuk 6 tahun data 1h) sebelum disaring.
+    """
+    X = np.ascontiguousarray(windows[mask], dtype="float32")
+    return X if sequence else X.reshape(len(X), -1)
 
 
 @dataclass
@@ -317,24 +330,22 @@ def prepare_dataset(df_feat: pd.DataFrame, feature_cols: list[str],
     labels = df_feat["label"].to_numpy(dtype="int64")
 
     scaler = StandardScaler().fit(raw[:i_train_end])
-    scaled = scaler.transform(raw)
+    scaled = scaler.transform(raw).astype("float32")
 
     X_all = make_windows(scaled, lb)                 # sampel k memakai baris k..k+lb-1
     end_idx = np.arange(lb - 1, n)                   # indeks baris terakhir tiap window
     y_all = labels[end_idx]
 
     purge = cfg.horizon                              # hindari overlap label antar split
-    m_train = end_idx < (i_train_end - purge)
-    m_val = (end_idx >= i_train_end) & (end_idx < (i_val_end - purge))
+    m_train = (end_idx < (i_train_end - purge))
+    m_val = (end_idx >= i_train_end + lb - 1) & (end_idx < (i_val_end - purge))
     m_test = end_idx >= i_val_end
-
-    if flatten:
-        X_all = X_all.reshape(len(X_all), -1)
+    seq = not flatten
 
     return Dataset(
-        X_train=X_all[m_train].astype("float32"), y_train=y_all[m_train],
-        X_val=X_all[m_val].astype("float32"), y_val=y_all[m_val],
-        X_test=X_all[m_test].astype("float32"), y_test=y_all[m_test],
+        X_train=_take(X_all, m_train, seq), y_train=y_all[m_train],
+        X_val=_take(X_all, m_val, seq), y_val=y_all[m_val],
+        X_test=_take(X_all, m_test, seq), y_test=y_all[m_test],
         idx_train=end_idx[m_train], idx_val=end_idx[m_val], idx_test=end_idx[m_test],
         scaler=scaler, feature_cols=feature_cols, df=df_feat,
     )
@@ -358,13 +369,11 @@ def prepare_fold(df_feat: pd.DataFrame, feature_cols: list[str], cfg: Config,
     lb = cfg.lookback
 
     scaler = StandardScaler().fit(raw[fold.train_start:fold.train_end])
-    scaled = scaler.transform(raw)
+    scaled = scaler.transform(raw).astype("float32")
 
     X_all = make_windows(scaled, lb)
     end_idx = np.arange(lb - 1, len(df_feat))
     y_all = labels[end_idx]
-    if not sequence:
-        X_all = X_all.reshape(len(X_all), -1)
 
     # window train & val harus sepenuhnya berada di dalam bloknya sendiri
     m_train = (end_idx >= fold.train_start + lb - 1) & (end_idx < fold.train_end)
@@ -374,9 +383,9 @@ def prepare_fold(df_feat: pd.DataFrame, feature_cols: list[str], cfg: Config,
     m_test = (end_idx >= fold.test_start) & (end_idx < fold.test_end)
 
     return Dataset(
-        X_train=X_all[m_train].astype("float32"), y_train=y_all[m_train],
-        X_val=X_all[m_val].astype("float32"), y_val=y_all[m_val],
-        X_test=X_all[m_test].astype("float32"), y_test=y_all[m_test],
+        X_train=_take(X_all, m_train, sequence), y_train=y_all[m_train],
+        X_val=_take(X_all, m_val, sequence), y_val=y_all[m_val],
+        X_test=_take(X_all, m_test, sequence), y_test=y_all[m_test],
         idx_train=end_idx[m_train], idx_val=end_idx[m_val], idx_test=end_idx[m_test],
         scaler=scaler, feature_cols=feature_cols, df=df_feat,
     )
@@ -389,9 +398,7 @@ def transform_live(df_feat: pd.DataFrame, feature_cols: list[str],
     Untuk inference/simulasi: ubah seluruh df_feat menjadi X + indeks barisnya.
     Memakai scaler hasil training (tidak di-fit ulang).
     """
-    scaled = scaler.transform(df_feat[feature_cols].to_numpy(dtype="float64"))
+    scaled = scaler.transform(df_feat[feature_cols].to_numpy(dtype="float64")).astype("float32")
     X = make_windows(scaled, cfg.lookback)
-    if flatten:
-        X = X.reshape(len(X), -1)
     end_idx = np.arange(cfg.lookback - 1, len(df_feat))
-    return X.astype("float32"), end_idx
+    return _take(X, np.ones(len(X), dtype=bool), not flatten), end_idx

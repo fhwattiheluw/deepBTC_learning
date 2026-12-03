@@ -132,11 +132,16 @@ def fetch_yahoo(symbol: str, interval: str, days: int,
 # Sumber 3: Bitstamp BTC/USD per menit yang di-hosting di GitHub
 # ======================================================================
 def _download(url: str, dest, timeout: int = 600) -> None:
+    """Unduh ke file .part lalu ganti nama: unduhan yang terputus tidak
+    meninggalkan file terpotong yang kemudian dianggap cache valid."""
+    dest = Path(dest)
+    tmp = dest.with_name(dest.name + ".part")
     with requests.get(url, headers=HEADERS, timeout=timeout, stream=True) as r:
         r.raise_for_status()
-        with open(dest, "wb") as fh:
+        with open(tmp, "wb") as fh:
             for chunk in r.iter_content(chunk_size=1 << 20):
                 fh.write(chunk)
+    tmp.replace(dest)
 
 
 def fetch_bitstamp_github(interval: str, days: int) -> pd.DataFrame:
@@ -171,9 +176,15 @@ def fetch_bitstamp_github(interval: str, days: int) -> pd.DataFrame:
     m.index = pd.to_datetime(m["timestamp"], unit="s", utc=True)
     rule = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
             "1h": "1h", "2h": "2h", "4h": "4h", "1d": "1D"}[interval]
-    out = (m.resample(rule).agg({"open": "first", "high": "max", "low": "min",
-                                 "close": "last", "volume": "sum"})
-             .dropna().reset_index(names="timestamp"))
+    agg = m.resample(rule).agg({"open": "first", "high": "max", "low": "min",
+                                "close": "last", "volume": "sum", "timestamp": "count"})
+    # data menit Bitstamp lengkap (menit kosong diisi candle datar), jadi hanya
+    # candle TERAKHIR yang bisa belum lengkap -> buang bila menitnya kurang
+    need = int(pd.Timedelta(rule) / pd.Timedelta("1min"))
+    if len(agg) and agg["timestamp"].iloc[-1] < need:
+        agg = agg.iloc[:-1]
+    out = (agg.drop(columns="timestamp").dropna()
+              .reset_index(names="timestamp"))
     return out
 
 
@@ -213,31 +224,60 @@ def fetch_synthetic(interval: str, days: int, seed: int = 7) -> pd.DataFrame:
     open_ = np.concatenate([[close[0]], close[:-1]])
     volume = np.abs(rng.lognormal(6.0, 0.8, n)) * (1 + 8 * np.abs(ret))
 
-    return pd.DataFrame({"timestamp": idx, "open": open_, "high": np.maximum(high, close),
-                         "low": np.minimum(low, close), "close": close, "volume": volume})
+    hi = np.maximum.reduce([high, open_, close])
+    lo = np.minimum.reduce([low, open_, close])
+    return pd.DataFrame({"timestamp": idx, "open": open_, "high": hi,
+                         "low": lo, "close": close, "volume": volume})
 
 
 # ======================================================================
 # Pembersihan & validasi kualitas data
 # ======================================================================
-def clean_ohlcv(df: pd.DataFrame, interval: str) -> pd.DataFrame:
+def clean_ohlcv(df: pd.DataFrame, interval: str, verbose: bool = True,
+                now: pd.Timestamp | None = None) -> pd.DataFrame:
+    """
+    Bersihkan OHLCV agar setiap baris = tepat satu candle yang SUDAH TUTUP:
+      * buang baris harga <= 0 / NaN; volume 0 tetap sah (pasar sepi)
+      * perbaiki candle tidak konsisten (high < open/close, low > open/close)
+      * isi celah waktu dengan candle datar (harga = close sebelumnya, volume 0)
+        sehingga lookback, horizon label, dan max_hold selalu = waktu nyata
+      * buang candle yang masih berjalan (timestamp + interval > sekarang);
+        bila tidak, sinyal live diambil dari candle setengah jadi
+    """
+    step = pd.Timedelta(milliseconds=_INTERVAL_MS.get(interval, 3_600_000))
     df = df.copy()
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
     df = (df.dropna(subset=OHLCV)
             .drop_duplicates(subset="timestamp")
-            .sort_values("timestamp")
-            .reset_index(drop=True))
+            .sort_values("timestamp"))
+    prices = ["open", "high", "low", "close"]
+    df = df[(df[prices] > 0).all(axis=1) & (df["volume"] >= 0)]
 
-    # buang bar tidak valid
-    df = df[(df[OHLCV] > 0).all(axis=1)]
-    df = df[(df["high"] >= df["low"])]
+    df["high"] = df[["open", "high", "close"]].max(axis=1)
+    df["low"] = df[["open", "low", "close"]].min(axis=1)
 
-    # laporan gap waktu
-    expected = pd.Timedelta(milliseconds=_INTERVAL_MS.get(interval, 3_600_000))
-    gaps = df["timestamp"].diff().gt(expected * 1.5).sum()
-    if gaps:
-        print(f"   [warn] {gaps} gap waktu terdeteksi (bar hilang di bursa)")
+    now = pd.Timestamp.now(tz="UTC") if now is None else now
+    forming = df["timestamp"] + step > now
+    if forming.any() and verbose:
+        print(f"   candle berjalan dibuang: {int(forming.sum())} "
+              f"(mulai {df.loc[forming, 'timestamp'].iloc[0]})")
+    df = df[~forming]
 
+    if len(df) > 1:
+        grid = pd.date_range(df["timestamp"].iloc[0], df["timestamp"].iloc[-1],
+                             freq=step, tz="UTC")
+        n_missing = len(grid) - len(df)
+        if n_missing > 0:
+            df = df.set_index("timestamp").reindex(grid)
+            filled = df["close"].isna()
+            df["close"] = df["close"].ffill()
+            for c in ("open", "high", "low"):
+                df[c] = df[c].fillna(df["close"])
+            df["volume"] = df["volume"].fillna(0.0)
+            df = df.rename_axis("timestamp").reset_index()
+            if verbose:
+                print(f"   [info] {int(filled.sum())} candle hilang diisi candle datar "
+                      f"(bursa down / tidak ada transaksi)")
     return df.reset_index(drop=True)
 
 
@@ -324,7 +364,7 @@ def collect(cfg: Config, use_cache: bool = True, verbose: bool = True) -> pd.Dat
         if df is None:
             raise RuntimeError("Semua sumber data gagal.")
 
-    df = clean_ohlcv(df, cfg.interval)
+    df = clean_ohlcv(df, cfg.interval, verbose=verbose)
     if used not in ("synthetic", "none") and not used.startswith(("cache", "csv")):
         df.to_csv(cache, index=False)
 

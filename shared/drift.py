@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from shared.config import ARTIFACT_DIR, CLASS_NAMES, Config
+from shared.config import ARTIFACT_DIR, CLASS_NAMES, Config, dump_json
 
 N_BINS = 10
 
@@ -51,10 +51,26 @@ def build_reference(ds, cfg: Config, path: Path | str) -> dict:
             "p01": float(np.quantile(vals, 0.01)),
             "p99": float(np.quantile(vals, 0.99)),
             "bin_edges": [float(x) for x in qs],
+            # proporsi NYATA data train per bin. Fitur diskrit (jam, hari) dan
+            # fitur yang di-clip punya massa besar di satu nilai, sehingga bin
+            # kuantil TIDAK berbobot sama — asumsi 1/N_BINS memicu alarm palsu.
+            "bin_props": [float(x) for x in _bin_props(qs, vals)],
         }
 
-    Path(path).write_text(json.dumps(ref, indent=2), encoding="utf-8")
+    dump_json(path, ref)
     return ref
+
+
+def _open_edges(edges) -> np.ndarray:
+    e = np.asarray(edges, dtype="float64").copy()
+    e[0], e[-1] = -np.inf, np.inf
+    return e
+
+
+def _bin_props(edges, values: np.ndarray) -> np.ndarray:
+    values = values[np.isfinite(values)]
+    counts = np.histogram(values, bins=_open_edges(edges))[0].astype("float64")
+    return counts / max(counts.sum(), 1.0)
 
 
 def load_reference(path: Path | str = ARTIFACT_DIR / "reference_stats.json") -> dict:
@@ -65,25 +81,23 @@ def load_reference(path: Path | str = ARTIFACT_DIR / "reference_stats.json") -> 
 # PSI
 # ======================================================================
 def psi(reference_edges: list[float], new_values: np.ndarray,
-        ref_counts: np.ndarray | None = None) -> float:
+        ref_props: list[float] | np.ndarray | None = None) -> float:
     """
-    Population Stability Index antara distribusi referensi (bin dari kuantil
-    train, jadi tiap bin ~ berbobot sama) dan distribusi data baru.
+    Population Stability Index antara distribusi referensi (proporsi data train
+    per bin) dan distribusi data baru. Bila ref_props tidak ada (artifact lama),
+    dipakai asumsi bin berbobot sama.
     """
     edges = np.asarray(reference_edges, dtype="float64")
-    if edges.size < 3:
+    if edges.size < 2:
         return 0.0
-    inner = edges.copy()
-    inner[0], inner[-1] = -np.inf, np.inf
     new_values = new_values[np.isfinite(new_values)]
     if new_values.size == 0:
         return 0.0
 
-    n_bins = inner.size - 1
-    new_counts = np.histogram(new_values, bins=inner)[0].astype("float64")
-    expected = (np.full(n_bins, 1.0 / n_bins) if ref_counts is None
-                else ref_counts / ref_counts.sum())
-    actual = new_counts / new_counts.sum()
+    n_bins = edges.size - 1
+    expected = (np.full(n_bins, 1.0 / n_bins) if ref_props is None
+                else np.asarray(ref_props, dtype="float64"))
+    actual = _bin_props(edges, new_values)
 
     eps = 1e-6
     expected = np.clip(expected, eps, None)
@@ -100,7 +114,8 @@ def check_drift(df_feat: pd.DataFrame, reference: dict, cfg: Config,
         if col not in recent.columns:
             per_feature[col] = {"psi": float("nan"), "status": "MISSING"}
             continue
-        val = psi(stats["bin_edges"], recent[col].to_numpy(dtype="float64"))
+        val = psi(stats["bin_edges"], recent[col].to_numpy(dtype="float64"),
+                  stats.get("bin_props"))
         status = ("OK" if val < cfg.drift_psi_warn
                   else "WARN" if val < cfg.drift_psi_alert else "ALERT")
         per_feature[col] = {"psi": round(val, 4), "status": status,

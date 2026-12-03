@@ -141,6 +141,28 @@ class Config:
         return cls(**data)
 
 
+def json_safe(obj):
+    """
+    Ubah NaN/Infinity menjadi null agar file JSON valid secara standar
+    (json.dumps bawaan menulis NaN/Infinity yang ditolak parser lain).
+    """
+    import math
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    if hasattr(obj, "item") and callable(obj.item):        # skalar numpy
+        return json_safe(obj.item())
+    return obj
+
+
+def dump_json(path: Path | str, obj, **kw) -> None:
+    Path(path).write_text(json.dumps(json_safe(obj), indent=2, allow_nan=False, **kw),
+                          encoding="utf-8")
+
+
 # label encoding dipakai di seluruh pipeline
 CLASS_SHORT, CLASS_FLAT, CLASS_LONG = 0, 1, 2
 CLASS_NAMES = {CLASS_SHORT: "SELL/SHORT", CLASS_FLAT: "FLAT/HOLD", CLASS_LONG: "BUY/LONG"}

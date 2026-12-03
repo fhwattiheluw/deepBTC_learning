@@ -69,7 +69,7 @@ import pandas as pd
 
 from shared import viz
 from shared.backtest import Backtester, EXIT_REASONS, compute_stats
-from shared.config import ARTIFACT_DIR, REPORT_DIR, Config
+from shared.config import ARTIFACT_DIR, REPORT_DIR, Config, dump_json
 from model_building.data_collection import collect
 from develop.deployment import load_bundle, predict_frame
 
@@ -268,6 +268,11 @@ def main() -> None:
 
     # ---- sumber sinyal
     wf_path = ARTIFACT_DIR / "wf_predictions.csv"
+    scheme = bundle["metrics"].get("validation_scheme", "holdout")
+    if wf_path.exists() and scheme != "walkforward":
+        print(f"   [warn] {wf_path.name} berasal dari training lain (model saat ini: "
+              f"{scheme}) — diabaikan")
+        wf_path = ARTIFACT_DIR / "__tidak_ada__.csv"
     use_wf = (a.signals == "walkforward"
               or (a.signals == "auto" and wf_path.exists()))
 
@@ -285,20 +290,33 @@ def main() -> None:
     else:
         df_raw = collect(cfg, use_cache=not a.no_cache)
         pred = predict_frame(bundle, df_raw)
-        print("   sinyal   : model final (prediksi ulang seluruh periode)")
-        signal_mode = "model final"
+        if scheme == "walkforward":
+            # model final walk-forward dilatih dengan SELURUH data: tidak ada
+            # periode yang benar-benar out-of-sample untuk model ini
+            print("   sinyal   : model final — PERINGATAN: model ini dilatih dengan "
+                  "seluruh data,\n              jadi hasil berikut IN-SAMPLE "
+                  "(terlalu optimistis). Pakai --signals walkforward.")
+            signal_mode = "model final (IN-SAMPLE, optimistis)"
+        else:
+            print("   sinyal   : model final (prediksi ulang)")
+            signal_mode = "model final"
 
     # ---- pilih periode
     pred["timestamp"] = pd.to_datetime(pred["timestamp"], utc=True)
     if a.start:
         pred = pred[pred["timestamp"] >= pd.Timestamp(a.start, tz="UTC")]
     if a.end:
-        pred = pred[pred["timestamp"] <= pd.Timestamp(a.end, tz="UTC")]
+        end = pd.Timestamp(a.end, tz="UTC")
+        if len(a.end.strip()) == 10:          # hanya tanggal -> sertakan sehari penuh
+            end = end + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
+        pred = pred[pred["timestamp"] <= end]
     if a.period == "test" and not (a.start or a.end) and not use_wf:
         ts = bundle["metrics"].get("test_start_timestamp")
         if ts:
             pred = pred[pred["timestamp"] >= pd.Timestamp(ts)]
-            print(f"   periode  : TEST / out-of-sample mulai {ts}")
+            label = ("TEST / out-of-sample" if scheme != "walkforward"
+                     else "periode test walk-forward (tetap IN-SAMPLE bagi model final)")
+            print(f"   periode  : {label} mulai {ts}")
     pred = pred.reset_index(drop=True)
 
     if len(pred) < 30:
@@ -315,13 +333,16 @@ def main() -> None:
 
     # ---- simpan keluaran
     trades_path = REPORT_DIR / "trades.csv"
+    # selalu tulis ulang semua keluaran: bila run ini tanpa transaksi, file dari
+    # run sebelumnya tidak boleh tertinggal dan disangka hasil run ini
+    for old_png in ("equity_curve.png", "exit_reasons.png"):
+        (REPORT_DIR / old_png).unlink(missing_ok=True)
+    trades.to_csv(trades_path, index=False)
+    plot_equity(curve, trades, cfg, REPORT_DIR / "equity_curve.png")
     if not trades.empty:
-        trades.to_csv(trades_path, index=False)
-        plot_equity(curve, trades, cfg, REPORT_DIR / "equity_curve.png")
         plot_exit_reasons(trades, REPORT_DIR / "exit_reasons.png")
     curve.to_csv(REPORT_DIR / "equity_curve.csv", index=False)
-    (REPORT_DIR / "simulation_summary.json").write_text(
-        json.dumps(stats, indent=2, ensure_ascii=False), encoding="utf-8")
+    dump_json(REPORT_DIR / "simulation_summary.json", stats, ensure_ascii=False)
 
     if not trades.empty:
         print("\n 10 posisi terakhir:")

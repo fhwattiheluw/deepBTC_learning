@@ -62,7 +62,7 @@ from sklearn.metrics import (accuracy_score, balanced_accuracy_score,
 
 from shared import viz
 from shared.config import (ARTIFACT_DIR, REPORT_DIR, CLASS_NAMES, Config,
-                           CLASS_LONG, CLASS_SHORT)
+                           CLASS_LONG, CLASS_SHORT, dump_json)
 from shared.drift import build_reference
 from model_building.data_collection import collect
 from model_building.features import build_features, prepare_dataset, prepare_fold
@@ -286,6 +286,8 @@ def main() -> None:
     ap.add_argument("--ensemble", type=int, default=Config.ensemble,
                     help="jumlah model per ensemble (seed berbeda)")
     ap.add_argument("--patience", type=int, default=Config.patience)
+    ap.add_argument("--seed", type=int, default=Config.random_state,
+                    help="seed acak; jalankan beberapa seed untuk mengukur variasi hasil")
     ap.add_argument("--stop-loss-atr", type=float, default=Config.stop_loss_atr)
     ap.add_argument("--take-profit-atr", type=float, default=Config.take_profit_atr)
     ap.add_argument("--backend", default="auto", choices=["auto", "keras", "sklearn"])
@@ -305,7 +307,8 @@ def main() -> None:
                  source=a.source, csv_path=a.csv_path, lookback=a.lookback,
                  horizon=a.horizon, label_mode=a.label_mode,
                  label_threshold=a.threshold, ensemble=a.ensemble,
-                 patience=a.patience, stop_loss_atr=a.stop_loss_atr,
+                 patience=a.patience, random_state=a.seed,
+                 stop_loss_atr=a.stop_loss_atr,
                  take_profit_atr=a.take_profit_atr, max_hold_bars=a.horizon,
                  backend=a.backend, arch=a.arch, validation=a.validation,
                  n_folds=a.n_folds, wf_scheme=a.wf_scheme,
@@ -314,6 +317,13 @@ def main() -> None:
     print("=" * 72)
     print(" PIPELINE PELATIHAN MODEL DEEP LEARNING — BTC")
     print("=" * 72)
+
+    # prediksi walk-forward dari training SEBELUMNYA harus dihapus: bila run ini
+    # memakai --validation holdout (atau gagal di tengah jalan), simulasi
+    # --signals auto akan diam-diam memakai prediksi model lama
+    stale = ARTIFACT_DIR / "wf_predictions.csv"
+    if stale.exists():
+        stale.unlink()
 
     # ---------------- TAHAP 1 ----------------
     df_raw = collect(cfg, use_cache=not a.no_cache)
@@ -330,8 +340,14 @@ def main() -> None:
                  f"{cfg.lookback * len(feature_cols)} neuron (window diratakan)")
     print(f"   fitur    : {len(feature_cols)} indikator")
     print(f"   input    : {shape_txt}")
-    print(f"   label    : return {cfg.horizon} bar ke depan, ambang "
-          f"±{cfg.label_threshold*100:.2f}%")
+    if cfg.label_mode == "triple_barrier":
+        print(f"   label    : triple-barrier — TP {cfg.take_profit_atr}xATR sebelum "
+              f"SL {cfg.stop_loss_atr}xATR dalam {cfg.horizon} bar")
+    else:
+        print(f"   label    : return {cfg.horizon} bar ke depan, ambang "
+              f"±{cfg.label_threshold*100:.2f}%")
+    dist = df_feat["label"].value_counts(normalize=True).reindex([0, 1, 2], fill_value=0)
+    print(f"   distribusi: SELL {dist[0]:.1%} | HOLD {dist[1]:.1%} | BUY {dist[2]:.1%}")
 
     oos, fold_info, fold_summary = None, [], {}
 
@@ -441,8 +457,7 @@ def main() -> None:
         # dipakai simulasi agar hanya memakai periode out-of-sample
         "test_start_timestamp": test_start,
     }
-    (ARTIFACT_DIR / "metrics.json").write_text(json.dumps(metrics, indent=2),
-                                               encoding="utf-8")
+    dump_json(ARTIFACT_DIR / "metrics.json", metrics)
     build_reference(ds, cfg, ARTIFACT_DIR / "reference_stats.json")
 
     print(f"   model & scaler  -> {ARTIFACT_DIR}")

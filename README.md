@@ -77,7 +77,8 @@ deepBTC_learning/
 │                          #   wf_predictions.csv (prediksi out-of-sample)
 ├── data/                  # cache data pasar (CSV)
 ├── reports/               # grafik & laporan evaluasi + simulasi
-└── logs/                  # log prediksi & riwayat drift
+├── logs/                  # log prediksi & riwayat drift
+└── tests/                 # tes otomatis (pytest)
 ```
 
 Alur kerjanya: `model_building/` **menghasilkan** isi `artifacts/`,
@@ -170,11 +171,34 @@ Keluaran → `reports/trades.csv`, `equity_curve.png`, `exit_reasons.png`,
 ### 3) Sinyal terkini & monitoring
 
 ```bash
-python develop/deployment.py --last 5        # sinyal + stop loss / take profit terkini
-python develop/deployment.py --json --log    # format JSON, dicatat ke logs/predictions.csv
-python develop/monitoring.py --check         # data drift (PSI) vs distribusi training
-python develop/monitoring.py --performance   # akurasi bergulir dari log prediksi
+python develop/deployment.py --last 5 --equity 2500   # sinyal + SL/TP + ukuran posisi untuk akun Anda
+python develop/deployment.py --json --log             # JSON, dicatat ke logs/predictions.csv
+python develop/monitoring.py --check                  # data drift (PSI) vs distribusi training
+python develop/monitoring.py --performance            # hit rate sinyal live vs hasil sebenarnya
 ```
+
+* Sinyal hanya memakai candle yang **sudah tutup**; candle yang sedang berjalan
+  dibuang. Bila candle terakhir sudah lama (data basi), muncul peringatan.
+* Bila model dilatih dari CSV atau data sintetis, sinyal live otomatis
+  mengambil data pasar terbaru (`--source` untuk memilih sumbernya).
+* `--performance` mengisi hasil sebenarnya (label triple-barrier) untuk setiap
+  sinyal yang dicatat setelah 24 jamnya lewat, lalu membandingkan hit rate
+  dengan win rate impas (SL ÷ (SL + TP) = 40%). Jalankan `deployment.py --log`
+  setiap jam (cron / Task Scheduler) agar lognya terisi.
+
+### 4) Pengujian otomatis
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+20 tes untuk bagian yang, bila salah, membuat backtest menipu: fitur tidak
+boleh mengintip masa depan, label triple-barrier dicocokkan dengan perhitungan
+brute-force, matematika eksekusi (entry di open berikutnya, SL didahulukan,
+gap, fee, ukuran posisi 1%), purge walk-forward, pembersihan data, dan PSI.
+Tes ini sudah diverifikasi dengan *mutation testing*: tujuh bug yang sengaja
+dimasukkan kembali semuanya tertangkap.
 
 ---
 
@@ -259,38 +283,41 @@ BTC turun dari ~94rb ke ~59rb. Modal 10.000 USDT, fee 0,04% + slippage 0,02%
 per sisi. Semua angka di bawah berasal dari prediksi yang tidak pernah dilihat
 model saat training.
 
-| | Versi sebelumnya | Versi sekarang |
-|---|---|---|
-| ROI | −10,81% | **+3,79%** |
-| Sharpe Ratio | −1,12 | **+0,35** |
-| Maximum Drawdown | −14,20% | **−7,71%** |
-| Jumlah posisi | 230 | 93 |
-| Profit factor | 0,80 | 1,09 |
-| Edge sinyal arah (return BUY − SELL) | −0,006% | **+0,127%** |
-| Buy & Hold di periode sama | −29,70% (MDD −55,84%) | −29,70% (MDD −55,84%) |
+| | Versi lama | Versi baru, run 1 | Versi baru, run 2 (setelah audit bug) |
+|---|---|---|---|
+| ROI | −10,81% | +3,79% | +19,48% |
+| Sharpe Ratio | −1,12 | +0,35 | +1,23 |
+| Maximum Drawdown | −14,20% | −7,71% | −6,59% |
+| Jumlah posisi | 230 | 93 | 129 |
+| Profit factor | 0,80 | 1,09 | 1,33 |
+| SQN | – | −0,08 | 1,27 |
+| Fold untung | – | 2 dari 4 | 4 dari 4 |
+| Buy & Hold di periode sama | −29,70% | −29,70% | −29,40% |
 
-Per fold (strategi vs buy & hold): +0,66% vs +36,21% · −1,89% vs −18,63% ·
-−0,19% vs −36,27% · +5,30% vs −0,60%.
+Per fold, run 2 (strategi vs buy & hold): +2,98% vs +35,82% · +12,47% vs −18,28% ·
++0,74% vs −36,11% · +2,39% vs −0,55%.
 
 ![ROI per fold](docs/img/walkforward_folds_btc_2025_2026.png)
 ![Kurva ekuitas](docs/img/equity_curve_btc_2025_2026.png)
 
 **Cara membaca hasil ini dengan jujur:**
 
-* Perbaikan terbesar adalah **pelindungan modal**: drawdown −7,7% saat BTC
-  jatuh −55,8% dari puncaknya. Agen hanya berada di pasar ~5% dari waktu.
-* Edge-nya **nyata tetapi tipis**. SQN ≈ 0 dan hanya 2 dari 4 fold yang untung;
-  sebagian besar profit datang dari fold 4. Ini belum layak untuk modal
-  sungguhan — perlakukan sebagai titik awal riset, bukan sistem siap pakai.
+* **Variasi antar-run lebih besar daripada edge-nya.** Input run 1 dan run 2
+  hampir identik (selisihnya 6 candle volume 0 dan presisi angka), tetapi ROI
+  berbeda 5× (+3,8% vs +19,5%). Satu angka backtest tidak bisa dipercaya
+  sendirian. Sebelum mempercayai model, jalankan beberapa seed dan lihat
+  sebarannya:
+  `for s in 1 2 3 4 5; do python model_building/train_model.py --source bitstamp --days 2162 --n-folds 4 --seed $s && python develop/simulate_trading.py | grep "ROI  "; done`
+* Yang **konsisten** di kedua run: hasil positif, drawdown kecil (−6,6% s.d.
+  −7,7%) saat BTC jatuh −55,8% dari puncaknya, agen hanya di pasar 5–8% waktu,
+  dan jauh lebih baik daripada versi lama.
 * Model lama terlihat lebih "akurat" (balanced accuracy 0,41) tetapi edge
   arahnya nol: ia pintar menebak kapan pasar *diam*, bukan *ke mana* pasar
   bergerak. Akurasi klasifikasi bukan ukuran profitabilitas.
 * Manajemen risiko saja (diuji di atas prediksi model lama) mengubah −12,5%
   menjadi ~0% dengan drawdown −6,8%. Ia menyelamatkan modal, tetapi tidak
   menciptakan edge — edge harus datang dari model.
-* Sisi BUY untung (+989 USDT, win rate 52,7%), sisi SELL rugi (−610 USDT,
-  win rate 34,2%) walaupun pasar sedang turun. Ini temuan dari data test,
-  jadi **tidak** dipakai untuk mengubah default.
+* Ini belum layak untuk modal sungguhan. Perlakukan sebagai titik awal riset.
 
 Reproduksi (butuh ~35 menit di 2 CPU, lebih cepat di mesin dengan GPU/CPU lebih banyak):
 
@@ -320,6 +347,9 @@ interest futures, dan forward test (paper trading) minimal 3 bulan.
 * **Threshold tanpa ngintip** — threshold probabilitas dipilih di blok validasi
   tiap fold, tidak pernah di blok test.
 * **Gap realistis** — bila harga membuka melewati stop, eksekusi di harga open.
+* **Satu baris = satu candle tutup** — candle yang sedang berjalan dibuang,
+  candle yang hilang diisi candle datar, candle volume 0 tetap dipakai. Dengan
+  begitu `lookback`, horizon label, dan `max_hold` selalu sama dengan waktu nyata.
 * **Conv1D causal** — konvolusi memakai padding `causal`, jadi tiap posisi
   waktu hanya melihat candle sebelumnya. Arah mundur pada BiGRU tetap sah
   karena hanya membaca ulang candle di dalam window yang seluruhnya berada

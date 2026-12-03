@@ -4,14 +4,23 @@
 ===============================================================================
  Tahap 1. Pengumpulan Data            -> data_collection.collect()
  Tahap 2. Pra-pemrosesan & Feature    -> features.build_features(), prepare_dataset()
- Tahap 3. Deep Neural Network (DNN)   -> model_dnn.DNNModel
- Tahap 4. Evaluasi Model              -> evaluate() di file ini
+ Tahap 3. Deep Neural Network         -> model_dnn.DNNModel (CNN-BiGRU)
+                                         Conv1D -> BiGRU -> Dense(softmax 3)
+ Tahap 4. Evaluasi Model              -> walk_forward.run_walk_forward()
+                                         (Walk-Forward Validation, bukan acak)
  Tahap 5. Deployment & Monitoring     -> artifacts/ + monitoring.build_reference()
 
 Contoh pemakaian
 ----------------
-    # training penuh dengan data real Binance 2 tahun, interval 1 jam
+    # CNN-BiGRU + walk-forward 5 fold, data real Binance 2 tahun
     python model_building/train_model.py --days 720 --interval 1h
+
+    # skema rolling (jendela train tetap) dan 8 fold
+    python model_building/train_model.py --wf-scheme rolling --n-folds 8
+
+    # arsitektur lain / validasi holdout tunggal (cara lama)
+    python model_building/train_model.py --arch lstm
+    python model_building/train_model.py --validation holdout
 
     # uji cepat tanpa internet (data sintetis — hanya untuk cek pipeline)
     python model_building/train_model.py --source synthetic --days 400 --epochs 40
@@ -22,8 +31,11 @@ Contoh pemakaian
 Keluaran
 --------
     artifacts/  model.keras|model.joblib, scaler.joblib, config.json,
-                metrics.json, reference_stats.json
-    reports/    training_curve.png, confusion_matrix.png, class_report.txt
+                metrics.json, reference_stats.json,
+                wf_predictions.csv  <- prediksi out-of-sample tiap fold,
+                                       dipakai langsung oleh simulasi trading
+    reports/    training_curve.png, confusion_matrix.png,
+                walkforward_folds.png, class_report.txt
 ===============================================================================
 """
 
@@ -53,8 +65,10 @@ from shared.config import (ARTIFACT_DIR, REPORT_DIR, CLASS_NAMES, Config,
                            CLASS_LONG, CLASS_SHORT)
 from shared.drift import build_reference
 from model_building.data_collection import collect
-from model_building.features import build_features, prepare_dataset
-from model_building.model_dnn import DNNModel, resolve_backend
+from model_building.features import build_features, prepare_dataset, prepare_fold
+from model_building.model_dnn import DNNModel, resolve_backend, needs_sequence
+from model_building.walk_forward import (full_fold, run_walk_forward,
+                                         summarize_folds)
 
 LABELS = [0, 1, 2]
 TARGET_NAMES = [CLASS_NAMES[i] for i in LABELS]
@@ -114,6 +128,50 @@ def evaluate(model: DNNModel, X, y, idx, df: pd.DataFrame,
     return res
 
 
+def evaluate_predictions(pred_df: pd.DataFrame, split_name: str) -> dict:
+    """
+    Evaluasi dari DataFrame prediksi (dipakai untuk hasil walk-forward
+    gabungan, di mana setiap bar diprediksi oleh model fold-nya sendiri).
+    """
+    y = pred_df["label"].to_numpy(dtype="int64")
+    proba = pred_df[["p_short", "p_flat", "p_long"]].to_numpy(dtype="float64")
+    pred = proba.argmax(axis=1)
+    fwd = pred_df["fwd_return"].to_numpy(dtype="float64")
+
+    try:
+        auc = float(roc_auc_score(y, proba, multi_class="ovr", average="macro"))
+    except Exception:                                   # noqa: BLE001
+        auc = float("nan")
+
+    econ = {}
+    for cls, name in CLASS_NAMES.items():
+        mask = pred == cls
+        econ[name] = {
+            "n_prediksi": int(mask.sum()),
+            "mean_fwd_return_pct": float(np.mean(fwd[mask]) * 100) if mask.any() else 0.0,
+            "hit_rate_arah_pct": float("nan"),
+        }
+    m_long, m_short = pred == CLASS_LONG, pred == CLASS_SHORT
+    edge = ((np.mean(fwd[m_long]) if m_long.any() else 0.0)
+            - (np.mean(fwd[m_short]) if m_short.any() else 0.0)) * 100
+
+    return {
+        "split": split_name,
+        "n": int(len(y)),
+        "accuracy": float(accuracy_score(y, pred)),
+        "balanced_accuracy": float(balanced_accuracy_score(y, pred)),
+        "f1_macro": float(f1_score(y, pred, average="macro", labels=LABELS,
+                                   zero_division=0)),
+        "roc_auc_ovr": auc,
+        "confusion_matrix": confusion_matrix(y, pred, labels=LABELS).tolist(),
+        "report": classification_report(y, pred, labels=LABELS,
+                                        target_names=TARGET_NAMES,
+                                        zero_division=0, digits=3),
+        "signal_economics": econ,
+        "signal_edge_pct": float(edge),
+    }
+
+
 def print_eval(res: dict) -> None:
     if res.get("n", 0) == 0:
         print(f"   [{res['split']}] kosong")
@@ -149,6 +207,30 @@ def plot_training_curve(history: dict, path) -> None:
     viz.style_axes(ax, "Kurva pelatihan DNN", "epoch", "loss")
     leg = ax.legend(frameon=False, fontsize=9, labelcolor=viz.TEXT_2)
     leg.set_title(None)
+    viz.save(fig, path)
+
+
+def plot_folds(fold_info: list[dict], path) -> None:
+    """Akurasi out-of-sample tiap fold — memperlihatkan kestabilan lintas waktu."""
+    if not fold_info:
+        return
+    fig, ax = viz.new_figure(9, 4.2)
+    labels = [f"fold {r['fold']}\n{r['test_mulai'][:10]}" for r in fold_info]
+    acc = [r["accuracy"] for r in fold_info]
+    mean = float(np.mean(acc))
+
+    ax.bar(labels, acc, color=viz.S1, width=0.55)
+    ax.axhline(mean, color=viz.TEXT_2, linewidth=1.2, linestyle="--",
+               label=f"rata-rata {mean:.3f}")
+    ax.axhline(1 / 3, color=viz.BAD, linewidth=1.2,
+               label="tebakan acak 0.333")
+    for i, v in enumerate(acc):
+        ax.text(i, v + 0.004, f"{v:.3f}", ha="center", fontsize=8.5, color=viz.TEXT)
+
+    ax.set_ylim(0, max(max(acc) * 1.35, 0.52))
+    viz.style_axes(ax, "Akurasi out-of-sample per fold (walk-forward)",
+                   "", "accuracy")
+    ax.legend(frameon=False, fontsize=8.5, labelcolor=viz.TEXT_2, loc="upper left")
     viz.save(fig, path)
 
 
@@ -189,7 +271,14 @@ def main() -> None:
     ap.add_argument("--horizon", type=int, default=6)
     ap.add_argument("--threshold", type=float, default=0.004)
     ap.add_argument("--backend", default="auto", choices=["auto", "keras", "sklearn"])
-    ap.add_argument("--arch", default="mlp", choices=["mlp", "lstm"])
+    ap.add_argument("--arch", default="cnn_bigru",
+                    choices=["cnn_bigru", "lstm", "mlp"])
+    ap.add_argument("--validation", default="walkforward",
+                    choices=["walkforward", "holdout"],
+                    help="walkforward = uji berjalan antiwaktu (disarankan)")
+    ap.add_argument("--n-folds", type=int, default=5)
+    ap.add_argument("--wf-scheme", default="expanding",
+                    choices=["expanding", "rolling"])
     ap.add_argument("--epochs", type=int, default=120)
     ap.add_argument("--batch-size", type=int, default=128)
     a = ap.parse_args()
@@ -197,7 +286,9 @@ def main() -> None:
     cfg = Config(symbol=a.symbol, interval=a.interval, history_days=a.days,
                  source=a.source, csv_path=a.csv_path, lookback=a.lookback,
                  horizon=a.horizon, label_threshold=a.threshold,
-                 backend=a.backend, epochs=a.epochs, batch_size=a.batch_size)
+                 backend=a.backend, arch=a.arch, validation=a.validation,
+                 n_folds=a.n_folds, wf_scheme=a.wf_scheme,
+                 epochs=a.epochs, batch_size=a.batch_size)
 
     print("=" * 72)
     print(" PIPELINE PELATIHAN MODEL DEEP LEARNING — BTC")
@@ -211,40 +302,87 @@ def main() -> None:
     print("\n[2/5] Pra-pemrosesan & Feature Engineering ...")
     df_feat, feature_cols = build_features(df_raw, cfg)
     cfg.feature_cols = feature_cols
-    flatten = a.arch != "lstm"
-    ds = prepare_dataset(df_feat, feature_cols, cfg, flatten=flatten)
-    print(f"   fitur    : {len(feature_cols)} indikator x lookback {cfg.lookback} "
-          f"= {ds.input_dim} input neuron")
+    backend = resolve_backend(cfg.backend)
+    sequence = needs_sequence(cfg.arch, backend)
+    shape_txt = (f"sekuens ({cfg.lookback} candle x {len(feature_cols)} fitur)"
+                 if sequence else
+                 f"{cfg.lookback * len(feature_cols)} neuron (window diratakan)")
+    print(f"   fitur    : {len(feature_cols)} indikator")
+    print(f"   input    : {shape_txt}")
     print(f"   label    : return {cfg.horizon} bar ke depan, ambang "
           f"±{cfg.label_threshold*100:.2f}%")
-    print(ds.summary())
 
-    if len(ds.y_train) < 500:
-        print("   [warn] sampel train sangat sedikit — tambah --days.")
+    oos, fold_info, fold_summary = None, [], {}
 
-    # ---------------- TAHAP 3 ----------------
-    backend = resolve_backend(cfg.backend)
-    print(f"\n[3/5] Melatih Deep Neural Network (backend={backend}, arch={a.arch}) ...")
-    seq_shape = None if flatten else ds.X_train.shape[1:]
-    model = DNNModel(cfg, ds.input_dim, backend=backend, arch=a.arch,
-                     seq_shape=seq_shape)
-    model.fit(ds.X_train, ds.y_train, ds.X_val, ds.y_val, verbose=True)
+    # ---------------- TAHAP 3 + 4 ----------------
+    if cfg.validation == "walkforward":
+        print(f"\n[3/5] Deep Neural Network — arsitektur {cfg.arch.upper()} "
+              f"(backend={backend})")
+        print(f"[4/5] Walk-Forward Validation — {cfg.n_folds} fold, "
+              f"skema {cfg.wf_scheme}, purge {cfg.horizon} bar")
+        oos, fold_info = run_walk_forward(df_feat, feature_cols, cfg, verbose=True)
+        fold_summary = summarize_folds(fold_info)
 
-    # ---------------- TAHAP 4 ----------------
-    print("\n[4/5] Evaluasi Model ...")
-    res_val = evaluate(model, ds.X_val, ds.y_val, ds.idx_val, ds.df, cfg, "validation")
-    res_test = evaluate(model, ds.X_test, ds.y_test, ds.idx_test, ds.df, cfg, "test")
-    print_eval(res_val)
-    print_eval(res_test)
+        print(f"\n   --- RINGKASAN ANTAR FOLD ---")
+        print(f"   accuracy rata-rata : {fold_summary['accuracy_mean']:.4f} "
+              f"± {fold_summary['accuracy_std']:.4f} "
+              f"(min {fold_summary['accuracy_min']:.4f}, "
+              f"max {fold_summary['accuracy_max']:.4f})")
+        print(f"   balanced accuracy  : {fold_summary['balanced_accuracy_mean']:.4f}  "
+              f"(baseline acak = 0.3333)")
+        print(f"   F1 macro           : {fold_summary['f1_macro_mean']:.4f}")
+        print(f"   kestabilan         : "
+              f"{'stabil lintas fold' if fold_summary['stabil'] else 'TIDAK stabil — hasil sangat bergantung periode'}")
+
+        res_oos = evaluate_predictions(oos, "walk-forward OOS gabungan")
+        print_eval(res_oos)
+
+        oos_path = ARTIFACT_DIR / "wf_predictions.csv"
+        oos.to_csv(oos_path, index=False)
+        plot_confusion(res_oos["confusion_matrix"],
+                       REPORT_DIR / "confusion_matrix.png",
+                       "Confusion matrix — prediksi out-of-sample walk-forward")
+        plot_folds(fold_info, REPORT_DIR / "walkforward_folds.png")
+        (REPORT_DIR / "class_report.txt").write_text(
+            f"WALK-FORWARD OOS\n{res_oos['report']}", encoding="utf-8")
+
+        # model FINAL untuk deployment: dilatih di SELURUH data
+        print("\n   Melatih model final (seluruh data) untuk deployment ...")
+        ds = prepare_fold(df_feat, feature_cols, cfg,
+                          full_fold(len(df_feat), cfg), sequence=sequence)
+        seq_shape = ds.X_train.shape[1:] if sequence else None
+        model = DNNModel(cfg, ds.input_dim, backend=backend, seq_shape=seq_shape)
+        model.fit(ds.X_train, ds.y_train, ds.X_val, ds.y_val, verbose=False)
+        res_val = evaluate(model, ds.X_val, ds.y_val, ds.idx_val, ds.df, cfg,
+                           "validasi model final")
+        print(f"   model final: accuracy validasi {res_val['accuracy']:.4f}")
+        res_test = res_oos
+        test_start = str(oos["timestamp"].iloc[0])
+
+    else:   # ---------------- holdout tunggal (cara lama) ----------------
+        ds = prepare_dataset(df_feat, feature_cols, cfg, flatten=not sequence)
+        print(ds.summary())
+        print(f"\n[3/5] Melatih DNN {cfg.arch.upper()} (backend={backend}) ...")
+        seq_shape = ds.X_train.shape[1:] if sequence else None
+        model = DNNModel(cfg, ds.input_dim, backend=backend, seq_shape=seq_shape)
+        model.fit(ds.X_train, ds.y_train, ds.X_val, ds.y_val, verbose=True)
+
+        print("\n[4/5] Evaluasi Model ...")
+        res_val = evaluate(model, ds.X_val, ds.y_val, ds.idx_val, ds.df, cfg, "validation")
+        res_test = evaluate(model, ds.X_test, ds.y_test, ds.idx_test, ds.df, cfg, "test")
+        print_eval(res_val)
+        print_eval(res_test)
+        if res_test.get("n"):
+            plot_confusion(res_test["confusion_matrix"],
+                           REPORT_DIR / "confusion_matrix.png",
+                           "Confusion matrix — data test (out-of-sample)")
+            (REPORT_DIR / "class_report.txt").write_text(
+                f"VALIDATION\n{res_val.get('report','-')}\n\nTEST\n{res_test['report']}",
+                encoding="utf-8")
+        test_start = (str(df_feat["timestamp"].iloc[ds.idx_test[0]])
+                      if len(ds.idx_test) else None)
 
     plot_training_curve(model.history, REPORT_DIR / "training_curve.png")
-    if res_test.get("n"):
-        plot_confusion(res_test["confusion_matrix"],
-                       REPORT_DIR / "confusion_matrix.png",
-                       "Confusion matrix — data test (out-of-sample)")
-        (REPORT_DIR / "class_report.txt").write_text(
-            f"VALIDATION\n{res_val.get('report','-')}\n\nTEST\n{res_test['report']}",
-            encoding="utf-8")
 
     # ---------------- TAHAP 5 ----------------
     print("\n[5/5] Deployment & Monitoring — menyimpan artifact ...")
@@ -259,13 +397,15 @@ def main() -> None:
         "period_start": str(df_feat["timestamp"].iloc[0]),
         "period_end": str(df_feat["timestamp"].iloc[-1]),
         "n_features": len(feature_cols), "input_dim": ds.input_dim,
-        "backend": backend, "arch": a.arch,
+        "backend": backend, "arch": cfg.arch,
+        "validation_scheme": cfg.validation,
         "python": platform.python_version(),
+        "walkforward_summary": fold_summary,
+        "walkforward_folds": fold_info,
         "validation": {k: v for k, v in res_val.items() if k != "report"},
         "test": {k: v for k, v in res_test.items() if k != "report"},
-        # indeks awal test disimpan agar simulasi memakai periode out-of-sample
-        "test_start_timestamp": (str(df_feat["timestamp"].iloc[ds.idx_test[0]])
-                                 if len(ds.idx_test) else None),
+        # dipakai simulasi agar hanya memakai periode out-of-sample
+        "test_start_timestamp": test_start,
     }
     (ARTIFACT_DIR / "metrics.json").write_text(json.dumps(metrics, indent=2),
                                                encoding="utf-8")
@@ -273,8 +413,11 @@ def main() -> None:
 
     print(f"   model & scaler  -> {ARTIFACT_DIR}")
     print(f"   grafik & laporan-> {REPORT_DIR}")
+    if oos is not None:
+        print(f"   prediksi OOS    -> {ARTIFACT_DIR/'wf_predictions.csv'} "
+              f"({len(oos)} bar)")
     print("\nSelesai. Lanjut ke simulasi trading:")
-    print("   python develop/simulate_trading.py --period test")
+    print("   python develop/simulate_trading.py")
     print("=" * 72)
 
 

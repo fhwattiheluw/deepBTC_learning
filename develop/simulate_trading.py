@@ -2,14 +2,32 @@
 ===============================================================================
  SIMULASI TRADING BTC (BACKTEST) DENGAN MODEL DEEP LEARNING
 ===============================================================================
-Memakai data pasar REAL dan model DNN hasil `train_model.py`, lalu
-mensimulasikan eksekusi order bar demi bar dan melaporkan:
+Alur singkat input -> output
+----------------------------
+  1. INPUT   : matriks fitur (OHLCV + RSI + MACD + ATR + ...) selama N candle
+               terakhir  ->  bentuk (lookback, n_fitur).
+  2. MODEL   : Conv1D membaca pola candlestick lokal -> BiGRU menganalisis
+               tren dua arah -> Dense mengeluarkan probabilitas sinyal
+               [SELL, HOLD, BUY].
+  3. EKSEKUSI: agen simulasi membuka/menutup posisi sesuai sinyal + aturan
+               risiko, lalu mencatat hasil akhir ke ROI, Sharpe Ratio, dan
+               Maximum Drawdown.
+
+Secara default sinyal diambil dari `artifacts/wf_predictions.csv`, yaitu
+prediksi WALK-FORWARD: setiap bar diprediksi oleh model yang hanya dilatih
+dengan data sebelum bar tersebut. Inilah satu-satunya cara backtest yang
+bebas dari kebocoran data masa depan. Gunakan `--signals model` bila ingin
+memakai model final untuk memprediksi ulang seluruh periode (nilainya akan
+terlihat lebih bagus, tetapi optimistis dan tidak realistis).
+
+Laporan yang dihasilkan:
 
     * PROFIT dan LOSS  (total, rata-rata, terbesar, per posisi)
     * POSISI BUY (long) dan POSISI SELL (short): jumlah, win rate, PnL
     * STOP LOSS: berapa kali tersentuh dan total kerugiannya
     * TAKE PROFIT, SIGNAL FLIP, TIMEOUT sebagai alasan keluar lainnya
-    * Ekuitas akhir, max drawdown, profit factor, Sharpe, expectancy
+    * ROI, Sharpe Ratio, Maximum Drawdown (evaluasi akhir agen)
+    * Ekuitas akhir, profit factor, expectancy, Sortino
     * Perbandingan terhadap strategi Buy & Hold
 
 Asumsi eksekusi (dibuat realistis, bukan optimistis)
@@ -26,7 +44,8 @@ Asumsi eksekusi (dibuat realistis, bukan optimistis)
 
 Pemakaian
 ---------
-    python develop/simulate_trading.py                      # periode test, default
+    python develop/simulate_trading.py                      # sinyal walk-forward OOS
+    python develop/simulate_trading.py --signals model     # pakai model final
     python develop/simulate_trading.py --period all
     python develop/simulate_trading.py --start 2025-01-01 --end 2025-06-30
     python develop/simulate_trading.py --capital 5000 --stop-loss-atr 1.5 --threshold 0.5
@@ -273,6 +292,10 @@ def compute_stats(sim: TradingSimulator, pred: pd.DataFrame) -> dict:
         "modal_akhir": round(cap1, 2),
         "net_pnl": round(net, 2),
         "return_pct": round(net / cap0 * 100, 2),
+        "roi_pct": round(net / cap0 * 100, 2),
+        "roi_tahunan_pct": round(
+            ((cap1 / cap0) ** (cfg.bars_per_year / max(len(pred), 1)) - 1) * 100, 2)
+        if cap1 > 0 else -100.0,
     }
 
     if trades.empty:
@@ -405,6 +428,13 @@ def print_report(s: dict, cfg: Config) -> None:
     print(f" Sortino ratio           : {s['sortino_ratio']:>14}")
     print(f" Return Buy & Hold       : {s['buy_hold_return_pct']:>+14.2f}%")
     print(f" Selisih vs Buy & Hold   : {s['outperformance_pct']:>+14.2f}%")
+
+    print(f"\n{line}\n EVALUASI AKHIR AGEN SIMULASI\n{line}")
+    print(f" Sumber sinyal           : {s.get('sumber_sinyal', '-')}")
+    print(f" ROI                     : {s['roi_pct']:>+14.2f}%   "
+          f"(setara {s['roi_tahunan_pct']:+.2f}%/tahun)")
+    print(f" Sharpe Ratio            : {s['sharpe_ratio']:>14.3f}")
+    print(f" Maximum Drawdown        : {s['max_drawdown_pct']:>14.2f}%")
     print(line)
 
 
@@ -464,6 +494,11 @@ def plot_exit_reasons(trades: pd.DataFrame, path) -> None:
 # ======================================================================
 def main() -> None:
     ap = argparse.ArgumentParser(description="Simulasi trading BTC dengan model DNN")
+    ap.add_argument("--signals", default="auto",
+                    choices=["auto", "walkforward", "model"],
+                    help="auto = pakai prediksi walk-forward bila tersedia; "
+                         "walkforward = wajib pakai prediksi OOS tiap fold; "
+                         "model = prediksi ulang dengan model final")
     ap.add_argument("--period", default="test", choices=["test", "all"],
                     help="test = out-of-sample (default), all = seluruh data")
     ap.add_argument("--start", default="", help="tanggal mulai, mis. 2025-01-01")
@@ -493,11 +528,30 @@ def main() -> None:
     if a.no_short: cfg.allow_short = False
 
     print("=" * 72)
-    print(" SIMULASI TRADING — memuat data & model")
+    print(" SIMULASI TRADING — memuat data & sinyal model")
     print("=" * 72)
 
-    df_raw = collect(cfg, use_cache=not a.no_cache)
-    pred = predict_frame(bundle, df_raw)
+    # ---- sumber sinyal
+    wf_path = ARTIFACT_DIR / "wf_predictions.csv"
+    use_wf = (a.signals == "walkforward"
+              or (a.signals == "auto" and wf_path.exists()))
+
+    if use_wf:
+        if not wf_path.exists():
+            raise SystemExit(f"{wf_path} tidak ada. Jalankan training dengan "
+                             f"--validation walkforward lebih dulu.")
+        pred = pd.read_csv(wf_path)
+        n_folds = pred["fold"].nunique() if "fold" in pred.columns else 0
+        print(f"   sinyal   : prediksi OUT-OF-SAMPLE walk-forward "
+              f"({n_folds} fold, {len(pred)} bar)")
+        print(f"   catatan  : setiap bar diprediksi oleh model yang HANYA "
+              f"dilatih dengan data sebelumnya")
+        signal_mode = "walk-forward out-of-sample"
+    else:
+        df_raw = collect(cfg, use_cache=not a.no_cache)
+        pred = predict_frame(bundle, df_raw)
+        print("   sinyal   : model final (prediksi ulang seluruh periode)")
+        signal_mode = "model final"
 
     # ---- pilih periode
     pred["timestamp"] = pd.to_datetime(pred["timestamp"], utc=True)
@@ -505,7 +559,7 @@ def main() -> None:
         pred = pred[pred["timestamp"] >= pd.Timestamp(a.start, tz="UTC")]
     if a.end:
         pred = pred[pred["timestamp"] <= pd.Timestamp(a.end, tz="UTC")]
-    if a.period == "test" and not (a.start or a.end):
+    if a.period == "test" and not (a.start or a.end) and not use_wf:
         ts = bundle["metrics"].get("test_start_timestamp")
         if ts:
             pred = pred[pred["timestamp"] >= pd.Timestamp(ts)]
@@ -521,6 +575,7 @@ def main() -> None:
     sim.run(pred, verbose=a.verbose)
 
     stats, trades, curve = compute_stats(sim, pred)
+    stats["sumber_sinyal"] = signal_mode
     print_report(stats, cfg)
 
     # ---- simpan keluaran

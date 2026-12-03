@@ -41,8 +41,17 @@ class Config:
 
     # ---------------- 3. Model DNN ----------------
     backend: str = "auto"            # auto | keras | sklearn
-    hidden_units: tuple = (256, 128, 64)
+    arch: str = "cnn_bigru"          # cnn_bigru | lstm | mlp
+    # --- CNN-BiGRU: Conv1D membaca pola candlestick lokal,
+    #     BiGRU menganalisis tren dua arah, Dense -> softmax 3 kelas
+    conv_filters: tuple = (64, 128)  # jumlah filter tiap lapisan Conv1D
+    conv_kernel: int = 3             # lebar kernel (jumlah candle per pola lokal)
+    conv_pool: int = 2               # MaxPooling antar blok konvolusi
+    gru_units: tuple = (96, 48)      # unit tiap lapisan BiGRU (bidirectional)
+    dense_units: tuple = (64,)       # lapisan Dense sebelum output
+    hidden_units: tuple = (256, 128, 64)   # dipakai arch="mlp" / fallback sklearn
     dropout: float = 0.3
+    recurrent_dropout: float = 0.0   # >0 memperlambat training secara signifikan
     l2_reg: float = 1e-4
     learning_rate: float = 7e-4
     batch_size: int = 128
@@ -51,7 +60,11 @@ class Config:
     random_state: int = 42
 
     # ---------------- 4. Evaluasi / split ----------------
-    train_ratio: float = 0.70
+    validation: str = "walkforward"  # walkforward | holdout
+    n_folds: int = 5                 # jumlah fold walk-forward
+    wf_scheme: str = "expanding"     # expanding (anchored) | rolling (sliding)
+    wf_val_ratio: float = 0.15       # porsi blok train yang dipakai sebagai validasi
+    train_ratio: float = 0.70        # dipakai bila validation="holdout"
     val_ratio: float = 0.15          # sisanya = test (out-of-sample)
 
     # ---------------- 5. Simulasi trading ----------------

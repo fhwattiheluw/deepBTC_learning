@@ -30,7 +30,7 @@ import pandas as pd
 
 from shared.config import ARTIFACT_DIR, CLASS_NAMES, CLASS_LONG, CLASS_SHORT, Config
 from model_building.features import build_features, transform_live
-from model_building.model_dnn import DNNModel
+from model_building.model_dnn import DNNModel, needs_sequence
 from develop.monitoring import log_prediction
 
 
@@ -65,7 +65,8 @@ def predict_frame(bundle: dict, df_raw: pd.DataFrame) -> pd.DataFrame:
         raise RuntimeError(f"fitur hilang dibanding saat training: {missing}")
     cols = cfg.feature_cols or feature_cols
 
-    flatten = bundle["model"].arch != "lstm"
+    mdl = bundle["model"]
+    flatten = not needs_sequence(mdl.arch, mdl.backend)
     X, idx = transform_live(df_feat, cols, bundle["scaler"], cfg, flatten=flatten)
     proba = bundle["model"].predict_proba(X)
 

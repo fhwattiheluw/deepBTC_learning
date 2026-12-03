@@ -224,6 +224,48 @@ def prepare_dataset(df_feat: pd.DataFrame, feature_cols: list[str],
     )
 
 
+def prepare_fold(df_feat: pd.DataFrame, feature_cols: list[str], cfg: Config,
+                 fold, sequence: bool = True) -> Dataset:
+    """
+    Siapkan satu fold WALK-FORWARD.
+
+    Berbeda dari `prepare_dataset` (split tunggal), fungsi ini menerima objek
+    Fold berisi batas baris train/val/test, lalu:
+      * men-fit StandardScaler HANYA pada blok train fold tersebut,
+      * membentuk window sekuens (sampel, lookback, fitur) untuk CNN-BiGRU/LSTM,
+        atau window yang diratakan untuk MLP,
+      * memastikan window train tidak melewati batas blok train
+        (window pertama dimulai setelah lookback-1 bar pertama blok).
+    """
+    raw = df_feat[feature_cols].to_numpy(dtype="float64")
+    labels = df_feat["label"].to_numpy(dtype="int64")
+    lb = cfg.lookback
+
+    scaler = StandardScaler().fit(raw[fold.train_start:fold.train_end])
+    scaled = scaler.transform(raw)
+
+    X_all = make_windows(scaled, lb)
+    end_idx = np.arange(lb - 1, len(df_feat))
+    y_all = labels[end_idx]
+    if not sequence:
+        X_all = X_all.reshape(len(X_all), -1)
+
+    # window train & val harus sepenuhnya berada di dalam bloknya sendiri
+    m_train = (end_idx >= fold.train_start + lb - 1) & (end_idx < fold.train_end)
+    m_val = (end_idx >= fold.val_start + lb - 1) & (end_idx < fold.val_end)
+    # untuk test, window boleh memakai candle sebelum blok test (itulah yang
+    # tersedia saat live trading); yang dilarang hanyalah LABEL dari masa depan
+    m_test = (end_idx >= fold.test_start) & (end_idx < fold.test_end)
+
+    return Dataset(
+        X_train=X_all[m_train].astype("float32"), y_train=y_all[m_train],
+        X_val=X_all[m_val].astype("float32"), y_val=y_all[m_val],
+        X_test=X_all[m_test].astype("float32"), y_test=y_all[m_test],
+        idx_train=end_idx[m_train], idx_val=end_idx[m_val], idx_test=end_idx[m_test],
+        scaler=scaler, feature_cols=feature_cols, df=df_feat,
+    )
+
+
 def transform_live(df_feat: pd.DataFrame, feature_cols: list[str],
                    scaler: StandardScaler, cfg: Config,
                    flatten: bool = True) -> tuple[np.ndarray, np.ndarray]:

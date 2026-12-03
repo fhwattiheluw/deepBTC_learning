@@ -6,7 +6,9 @@ matplotlib>=3.8
 requests>=2.31
 joblib>=1.3
 
-# Deep learning (opsional tetapi disarankan).
-# Tanpa TensorFlow, pipeline otomatis memakai backend sklearn MLP (tetap DNN).
-# Pilih versi yang cocok dengan Python Anda (TF mendukung Python 3.9-3.12).
-tensorflow>=2.15,<2.21 ; python_version < "3.13"
+# Deep learning — WAJIB untuk arsitektur CNN-BiGRU (Conv1D + Bidirectional GRU).
+# Tanpa TensorFlow, pipeline otomatis turun ke backend scikit-learn MLP
+# (tetap jaringan 3 hidden layer, tetapi tanpa Conv1D/BiGRU).
+# Diuji dengan tensorflow-cpu 2.22 pada Python 3.13.
+tensorflow-cpu>=2.15 ; platform_system != "Darwin"
+tensorflow>=2.15     ; platform_system == "Darwin"

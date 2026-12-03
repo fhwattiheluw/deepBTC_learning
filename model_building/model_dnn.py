@@ -1,15 +1,35 @@
 """
-TAHAP 3 — DEEP NEURAL NETWORK (DNN)
-===================================
-Arsitektur: fully-connected deep network (MLP) di atas window fitur yang
-diratakan (lookback x n_fitur), dengan BatchNorm + Dropout + regularisasi L2,
-output softmax 3 kelas (SHORT / FLAT / LONG).
+TAHAP 3 — DEEP NEURAL NETWORK: CNN-BiGRU
+========================================
+Arsitektur utama (arch="cnn_bigru") bekerja di atas input SEKUENS
+berbentuk (lookback, n_fitur) — bukan vektor yang diratakan:
+
+    Input (N candle x fitur OHLCV+RSI+MACD+ATR+...)
+        |
+    Conv1D (causal) x2  -> membaca pola candlestick LOKAL
+        |                  (kernel 3 = pola 3 candle berurutan)
+    BatchNorm + ReLU + MaxPooling + Dropout
+        |
+    BiGRU x2            -> menganalisis tren DUA ARAH di dalam window
+        |                  (maju & mundur, lalu dirangkum)
+    Dense + Dropout
+        |
+    Dense(3, softmax)   -> probabilitas sinyal [SELL, HOLD, BUY]
+
+Catatan: Conv1D memakai padding "causal" sehingga setiap posisi waktu hanya
+melihat candle sebelumnya di dalam window (tidak mencampur informasi dari
+masa depan window). Arah mundur pada BiGRU tetap sah karena hanya membaca
+ulang candle-candle di DALAM window yang seluruhnya berada di masa lalu
+relatif terhadap titik keputusan.
+
+Arsitektur alternatif: "lstm" dan "mlp" (fully-connected pada window datar).
 
 Backend:
-  * keras   — TensorFlow/Keras (dipakai bila terpasang). Mendukung opsi
-              arsitektur MLP maupun LSTM, class_weight, early stopping.
+  * keras   — TensorFlow/Keras; mendukung cnn_bigru, lstm, mlp,
+              class_weight, early stopping, ReduceLROnPlateau.
   * sklearn — MLPClassifier sebagai fallback agar pipeline tetap jalan
-              di lingkungan tanpa TensorFlow (tetap deep: 3 hidden layer).
+              di lingkungan tanpa TensorFlow (tetap deep: 3 hidden layer,
+              tetapi TANPA Conv1D/BiGRU — kemampuannya lebih terbatas).
 
 Wrapper `DNNModel` menyeragamkan API: fit / predict_proba / save / load.
 """
@@ -45,6 +65,14 @@ def resolve_backend(requested: str = "auto") -> str:
     return "keras" if _keras_available() else "sklearn"
 
 
+def needs_sequence(arch: str, backend: str) -> bool:
+    """
+    True bila model menerima input 3D (sampel, lookback, fitur).
+    CNN-BiGRU dan LSTM butuh sekuens; MLP memakai window yang diratakan.
+    """
+    return backend == "keras" and arch in ("cnn_bigru", "lstm")
+
+
 def class_weights(y: np.ndarray) -> dict[int, float]:
     counts = np.bincount(y, minlength=N_CLASSES).astype("float64")
     counts[counts == 0] = 1.0
@@ -75,14 +103,21 @@ class DNNModel:
     """Model DNN klasifikasi arah harga dengan backend yang bisa ditukar."""
 
     def __init__(self, cfg: Config, input_dim: int, backend: str | None = None,
-                 arch: str = "mlp", seq_shape: tuple | None = None):
+                 arch: str | None = None, seq_shape: tuple | None = None):
         self.cfg = cfg
         self.input_dim = int(input_dim)
-        self.arch = arch
+        self.arch = arch or cfg.arch
         self.seq_shape = seq_shape
         self.backend = backend or resolve_backend(cfg.backend)
         self.model = None
         self.history: dict[str, list[float]] = {}
+
+        # backend sklearn tidak punya Conv1D/GRU -> turun ke MLP dengan peringatan
+        if self.backend == "sklearn" and self.arch in ("cnn_bigru", "lstm"):
+            print(f"   [warn] arch '{self.arch}' butuh TensorFlow. "
+                  f"Pasang 'tensorflow-cpu', atau pipeline memakai MLP sklearn.")
+            self.arch = "mlp"
+            self.seq_shape = None
 
     # ------------------------------------------------------ pembangunan
     def _build_keras(self):
@@ -93,7 +128,38 @@ class DNNModel:
         tf.random.set_seed(self.cfg.random_state)
         reg = regularizers.l2(self.cfg.l2_reg)
 
-        if self.arch == "lstm" and self.seq_shape is not None:
+        if self.arch == "cnn_bigru" and self.seq_shape is not None:
+            # ---- Conv1D: membaca pola candlestick lokal (beberapa candle berurutan)
+            inp = keras.Input(shape=self.seq_shape, name="window_fitur")
+            x = layers.BatchNormalization()(inp)
+            for i, f in enumerate(self.cfg.conv_filters):
+                x = layers.Conv1D(f, self.cfg.conv_kernel, padding="causal",
+                                  kernel_regularizer=reg,
+                                  kernel_initializer="he_normal",
+                                  name=f"conv1d_{i+1}")(x)
+                x = layers.BatchNormalization()(x)
+                x = layers.Activation("relu")(x)
+                # pooling hanya bila panjang sekuens masih memadai
+                if self.cfg.conv_pool > 1 and x.shape[1] and x.shape[1] >= 2 * self.cfg.conv_pool:
+                    x = layers.MaxPooling1D(self.cfg.conv_pool)(x)
+                x = layers.Dropout(self.cfg.dropout)(x)
+
+            # ---- BiGRU: menganalisis tren dari dua arah (maju & mundur)
+            n_gru = len(self.cfg.gru_units)
+            for i, u in enumerate(self.cfg.gru_units):
+                x = layers.Bidirectional(
+                    layers.GRU(u, return_sequences=(i < n_gru - 1),
+                               kernel_regularizer=reg,
+                               recurrent_dropout=self.cfg.recurrent_dropout),
+                    name=f"bigru_{i+1}")(x)
+                x = layers.Dropout(self.cfg.dropout)(x)
+
+            # ---- Dense: mengeluarkan probabilitas sinyal
+            for u in self.cfg.dense_units:
+                x = layers.Dense(u, activation="relu", kernel_regularizer=reg)(x)
+                x = layers.Dropout(self.cfg.dropout)(x)
+
+        elif self.arch == "lstm" and self.seq_shape is not None:
             inp = keras.Input(shape=self.seq_shape)
             x = layers.LSTM(96, return_sequences=True, kernel_regularizer=reg)(inp)
             x = layers.Dropout(self.cfg.dropout)(x)

@@ -4,7 +4,7 @@
 ===============================================================================
  Tahap 1. Pengumpulan Data            -> data_collection.collect()
  Tahap 2. Pra-pemrosesan & Feature    -> features.build_features(), prepare_dataset()
- Tahap 3. Deep Neural Network         -> model_dnn.DNNModel (CNN-BiGRU)
+ Tahap 3. Deep Neural Network         -> model_dnn.DNNEnsemble (CNN-BiGRU)
                                          Conv1D -> BiGRU -> Dense(softmax 3)
  Tahap 4. Evaluasi Model              -> walk_forward.run_walk_forward()
                                          (Walk-Forward Validation, bukan acak)
@@ -66,8 +66,8 @@ from shared.config import (ARTIFACT_DIR, REPORT_DIR, CLASS_NAMES, Config,
 from shared.drift import build_reference
 from model_building.data_collection import collect
 from model_building.features import build_features, prepare_dataset, prepare_fold
-from model_building.model_dnn import DNNModel, resolve_backend, needs_sequence
-from model_building.walk_forward import (full_fold, run_walk_forward,
+from model_building.model_dnn import DNNEnsemble, resolve_backend, needs_sequence
+from model_building.walk_forward import (NO_TRADE, full_fold, run_walk_forward,
                                          summarize_folds)
 
 LABELS = [0, 1, 2]
@@ -77,7 +77,7 @@ TARGET_NAMES = [CLASS_NAMES[i] for i in LABELS]
 # ======================================================================
 # TAHAP 4 — EVALUASI MODEL
 # ======================================================================
-def evaluate(model: DNNModel, X, y, idx, df: pd.DataFrame,
+def evaluate(model: DNNEnsemble, X, y, idx, df: pd.DataFrame,
              cfg: Config, split_name: str) -> dict:
     """Metrik klasifikasi + metrik ekonomi (mutu sinyal) untuk satu split."""
     if len(y) == 0:
@@ -211,26 +211,34 @@ def plot_training_curve(history: dict, path) -> None:
 
 
 def plot_folds(fold_info: list[dict], path) -> None:
-    """Akurasi out-of-sample tiap fold — memperlihatkan kestabilan lintas waktu."""
+    """ROI out-of-sample strategi vs Buy & Hold per fold walk-forward."""
     if not fold_info:
         return
-    fig, ax = viz.new_figure(9, 4.2)
+    fig, ax = viz.new_figure(10, 4.6)
+    x = np.arange(len(fold_info))
+    w = 0.38
+    strat = [r.get("test_roi_pct", 0.0) for r in fold_info]
+    bh = [r.get("buy_hold_pct", 0.0) for r in fold_info]
     labels = [f"fold {r['fold']}\n{r['test_mulai'][:10]}" for r in fold_info]
-    acc = [r["accuracy"] for r in fold_info]
-    mean = float(np.mean(acc))
 
-    ax.bar(labels, acc, color=viz.S1, width=0.55)
-    ax.axhline(mean, color=viz.TEXT_2, linewidth=1.2, linestyle="--",
-               label=f"rata-rata {mean:.3f}")
-    ax.axhline(1 / 3, color=viz.BAD, linewidth=1.2,
-               label="tebakan acak 0.333")
-    for i, v in enumerate(acc):
-        ax.text(i, v + 0.004, f"{v:.3f}", ha="center", fontsize=8.5, color=viz.TEXT)
-
-    ax.set_ylim(0, max(max(acc) * 1.35, 0.52))
-    viz.style_axes(ax, "Akurasi out-of-sample per fold (walk-forward)",
-                   "", "accuracy")
-    ax.legend(frameon=False, fontsize=8.5, labelcolor=viz.TEXT_2, loc="upper left")
+    b1 = ax.bar(x - w / 2 - 0.01, strat, width=w, color=viz.S1, label="Strategi CNN-BiGRU")
+    b2 = ax.bar(x + w / 2 + 0.01, bh, width=w, color=viz.S2, label="Buy & Hold")
+    ax.axhline(0, color=viz.NEUTRAL, linewidth=1)
+    span = max(max(map(abs, strat + bh)), 1.0)
+    for bars, vals in ((b1, strat), (b2, bh)):
+        for rect, v in zip(bars, vals):
+            off = span * 0.02
+            ax.text(rect.get_x() + rect.get_width() / 2, v + (off if v >= 0 else -off),
+                    f"{v:+.1f}%", ha="center", va="bottom" if v >= 0 else "top",
+                    fontsize=8, color=viz.TEXT)
+    for i, r in enumerate(fold_info):
+        if not r.get("trading_aktif", True):
+            ax.text(i - w / 2, span * 0.06, "tidak\ntrading", ha="center",
+                    fontsize=7.5, color=viz.TEXT_2)
+    ax.set_xticks(x, labels)
+    ax.set_ylim(-span * 1.25, span * 1.25)
+    viz.style_axes(ax, "ROI out-of-sample per fold walk-forward", "", "return (%)")
+    ax.legend(frameon=False, fontsize=8.5, labelcolor=viz.TEXT_2, loc="lower left")
     viz.save(fig, path)
 
 
@@ -264,28 +272,41 @@ def main() -> None:
     ap.add_argument("--interval", default="1h")
     ap.add_argument("--days", type=int, default=720)
     ap.add_argument("--source", default="auto",
-                    choices=["auto", "binance", "yahoo", "synthetic", "csv"])
+                    choices=["auto", "binance", "yahoo", "bitstamp", "synthetic", "csv"])
     ap.add_argument("--csv-path", default="")
     ap.add_argument("--no-cache", action="store_true")
-    ap.add_argument("--lookback", type=int, default=24)
-    ap.add_argument("--horizon", type=int, default=6)
-    ap.add_argument("--threshold", type=float, default=0.004)
+    ap.add_argument("--lookback", type=int, default=Config.lookback,
+                    help="jumlah candle per sampel input")
+    ap.add_argument("--horizon", type=int, default=Config.horizon,
+                    help="batas vertikal triple-barrier (bar)")
+    ap.add_argument("--label-mode", default=Config.label_mode,
+                    choices=["triple_barrier", "fixed_horizon"])
+    ap.add_argument("--threshold", type=float, default=Config.label_threshold,
+                    help="ambang return (hanya label fixed_horizon)")
+    ap.add_argument("--ensemble", type=int, default=Config.ensemble,
+                    help="jumlah model per ensemble (seed berbeda)")
+    ap.add_argument("--patience", type=int, default=Config.patience)
+    ap.add_argument("--stop-loss-atr", type=float, default=Config.stop_loss_atr)
+    ap.add_argument("--take-profit-atr", type=float, default=Config.take_profit_atr)
     ap.add_argument("--backend", default="auto", choices=["auto", "keras", "sklearn"])
     ap.add_argument("--arch", default="cnn_bigru",
                     choices=["cnn_bigru", "lstm", "mlp"])
     ap.add_argument("--validation", default="walkforward",
                     choices=["walkforward", "holdout"],
                     help="walkforward = uji berjalan antiwaktu (disarankan)")
-    ap.add_argument("--n-folds", type=int, default=5)
+    ap.add_argument("--n-folds", type=int, default=Config.n_folds)
     ap.add_argument("--wf-scheme", default="expanding",
                     choices=["expanding", "rolling"])
-    ap.add_argument("--epochs", type=int, default=120)
-    ap.add_argument("--batch-size", type=int, default=128)
+    ap.add_argument("--epochs", type=int, default=Config.epochs)
+    ap.add_argument("--batch-size", type=int, default=Config.batch_size)
     a = ap.parse_args()
 
     cfg = Config(symbol=a.symbol, interval=a.interval, history_days=a.days,
                  source=a.source, csv_path=a.csv_path, lookback=a.lookback,
-                 horizon=a.horizon, label_threshold=a.threshold,
+                 horizon=a.horizon, label_mode=a.label_mode,
+                 label_threshold=a.threshold, ensemble=a.ensemble,
+                 patience=a.patience, stop_loss_atr=a.stop_loss_atr,
+                 take_profit_atr=a.take_profit_atr, max_hold_bars=a.horizon,
                  backend=a.backend, arch=a.arch, validation=a.validation,
                  n_folds=a.n_folds, wf_scheme=a.wf_scheme,
                  epochs=a.epochs, batch_size=a.batch_size)
@@ -333,6 +354,19 @@ def main() -> None:
         print(f"   F1 macro           : {fold_summary['f1_macro_mean']:.4f}")
         print(f"   kestabilan         : "
               f"{'stabil lintas fold' if fold_summary['stabil'] else 'TIDAK stabil — hasil sangat bergantung periode'}")
+        print(f"   fold untung        : {fold_summary['fold_profit']} dari "
+              f"{fold_summary['n_folds']}  (trading aktif di "
+              f"{fold_summary['fold_trading_aktif']} fold)")
+
+        # threshold untuk pemakaian live = median hasil kalibrasi antar fold
+        thr_med = fold_summary["threshold_median"]
+        if thr_med < NO_TRADE:
+            cfg.prob_threshold = thr_med
+            print(f"   threshold live     : {thr_med:.2f} (median kalibrasi antar fold)")
+        else:
+            cfg.prob_threshold = NO_TRADE
+            print("   threshold live     : TIDAK TRADING — tidak ada fold yang "
+                  "menunjukkan edge di validasi. Jangan pakai model ini untuk live.")
 
         res_oos = evaluate_predictions(oos, "walk-forward OOS gabungan")
         print_eval(res_oos)
@@ -351,7 +385,7 @@ def main() -> None:
         ds = prepare_fold(df_feat, feature_cols, cfg,
                           full_fold(len(df_feat), cfg), sequence=sequence)
         seq_shape = ds.X_train.shape[1:] if sequence else None
-        model = DNNModel(cfg, ds.input_dim, backend=backend, seq_shape=seq_shape)
+        model = DNNEnsemble(cfg, ds.input_dim, backend=backend, seq_shape=seq_shape)
         model.fit(ds.X_train, ds.y_train, ds.X_val, ds.y_val, verbose=False)
         res_val = evaluate(model, ds.X_val, ds.y_val, ds.idx_val, ds.df, cfg,
                            "validasi model final")
@@ -364,7 +398,7 @@ def main() -> None:
         print(ds.summary())
         print(f"\n[3/5] Melatih DNN {cfg.arch.upper()} (backend={backend}) ...")
         seq_shape = ds.X_train.shape[1:] if sequence else None
-        model = DNNModel(cfg, ds.input_dim, backend=backend, seq_shape=seq_shape)
+        model = DNNEnsemble(cfg, ds.input_dim, backend=backend, seq_shape=seq_shape)
         model.fit(ds.X_train, ds.y_train, ds.X_val, ds.y_val, verbose=True)
 
         print("\n[4/5] Evaluasi Model ...")

@@ -35,7 +35,8 @@ import pandas as pd
 
 from shared.config import Config
 from model_building.features import prepare_fold
-from model_building.model_dnn import DNNModel, needs_sequence, resolve_backend
+from model_building.model_dnn import DNNEnsemble, needs_sequence, resolve_backend
+from shared.backtest import backtest
 
 
 # ======================================================================
@@ -114,15 +115,56 @@ def full_fold(n_rows: int, cfg: Config) -> Fold:
 
 
 # ======================================================================
+NO_TRADE = 1.01          # threshold di atas probabilitas maksimum -> tidak trading
+FRAME_COLS = ["timestamp", "open", "high", "low", "close", "volume",
+              "atr", "trend_ema", "label", "fwd_return"]
+
+
+def _frame(df_feat: pd.DataFrame, idx: np.ndarray, proba: np.ndarray) -> pd.DataFrame:
+    block = df_feat.iloc[idx][FRAME_COLS].copy().reset_index(drop=True)
+    block["p_short"], block["p_flat"], block["p_long"] = proba[:, 0], proba[:, 1], proba[:, 2]
+    block["pred_label"] = proba.argmax(axis=1)
+    block["confidence"] = proba.max(axis=1)
+    return block
+
+
+def calibrate_threshold(val_frame: pd.DataFrame, cfg: Config) -> tuple[float, list[dict]]:
+    """
+    Pilih threshold probabilitas di BLOK VALIDASI (tidak pernah melihat test).
+
+    Kriteria: SQN tertinggi (System Quality Number = sqrt(N) x rata-rata R /
+    simpangan R) di antara threshold yang menghasilkan >= min_val_trades
+    transaksi. SQN menghargai edge yang konsisten, bukan satu-dua transaksi
+    beruntung. Bila tidak ada threshold dengan SQN > 0, fold dianggap tidak
+    punya edge dan agen TIDAK trading di blok test-nya (skip_no_edge).
+    """
+    table, best = [], None
+    for thr in cfg.threshold_grid:
+        st = backtest(val_frame, cfg, threshold_override=float(thr))
+        n, sqn = st.get("total_posisi", 0), st.get("sqn", 0.0)
+        table.append({"threshold": float(thr), "trades": n, "sqn": sqn,
+                      "roi_pct": st["roi_pct"], "max_dd_pct": st["max_drawdown_pct"]})
+        if n >= cfg.min_val_trades and (best is None or sqn > best["sqn"]):
+            best = table[-1]
+    if best is None or best["sqn"] <= 0:
+        return (NO_TRADE if cfg.skip_no_edge else cfg.prob_threshold), table
+    return best["threshold"], table
+
+
 def run_walk_forward(df_feat: pd.DataFrame, feature_cols: list[str], cfg: Config,
                      verbose: bool = True) -> tuple[pd.DataFrame, list[dict]]:
     """
     Latih ulang model di setiap fold dan kumpulkan prediksi out-of-sample.
 
+    Per fold:
+      1. scaler + ensemble K model dilatih hanya dengan blok train fold itu
+      2. threshold dikalibrasi di blok validasi (backtest dengan aturan yang
+         sama persis dengan simulasi)
+      3. blok test diprediksi; threshold fold ikut disimpan per baris
+
     Return:
-        oos  : DataFrame prediksi OOS tersambung (timestamp, OHLC, atr,
-               p_short/p_flat/p_long, pred_label, label, fwd_return, fold)
-        info : ringkasan tiap fold (jumlah bar, akurasi, dll.)
+        oos  : DataFrame prediksi OOS tersambung (+ kolom threshold & fold)
+        info : ringkasan tiap fold (akurasi, threshold, hasil trading)
     """
     from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 
@@ -140,38 +182,52 @@ def run_walk_forward(df_feat: pd.DataFrame, feature_cols: list[str], cfg: Config
             continue
 
         seq_shape = ds.X_train.shape[1:] if ds.X_train.ndim == 3 else None
-        model = DNNModel(cfg, ds.input_dim, backend=backend, seq_shape=seq_shape)
+        model = DNNEnsemble(cfg, ds.input_dim, backend=backend, seq_shape=seq_shape)
         model.fit(ds.X_train, ds.y_train, ds.X_val, ds.y_val, verbose=False)
 
+        # --- kalibrasi threshold di validasi
+        val_frame = _frame(df_feat, ds.idx_val, model.predict_proba(ds.X_val))
+        if cfg.calibrate_threshold:
+            thr, cal_table = calibrate_threshold(val_frame, cfg)
+        else:
+            thr, cal_table = cfg.prob_threshold, []
+
+        # --- prediksi blok test
         proba = model.predict_proba(ds.X_test)
         pred = proba.argmax(axis=1)
-
-        block = df_feat.iloc[ds.idx_test][
-            ["timestamp", "open", "high", "low", "close", "volume",
-             "atr", "label", "fwd_return"]].copy().reset_index(drop=True)
-        block["p_short"], block["p_flat"], block["p_long"] = proba[:, 0], proba[:, 1], proba[:, 2]
-        block["pred_label"] = pred
-        block["confidence"] = proba.max(axis=1)
+        block = _frame(df_feat, ds.idx_test, proba)
+        block["threshold"] = thr
         block["fold"] = fold.k
         frames.append(block)
 
-        acc = float(accuracy_score(ds.y_test, pred))
+        fold_trade = backtest(block, cfg)          # performa trading fold ini saja
         rec = {
             "fold": fold.k,
             "train_bars": int(fold.train_end - fold.train_start),
             "test_bars": int(len(ds.y_test)),
             "test_mulai": str(block["timestamp"].iloc[0]),
             "test_akhir": str(block["timestamp"].iloc[-1]),
-            "accuracy": round(acc, 4),
+            "accuracy": round(float(accuracy_score(ds.y_test, pred)), 4),
             "balanced_accuracy": round(float(balanced_accuracy_score(ds.y_test, pred)), 4),
             "f1_macro": round(float(f1_score(ds.y_test, pred, average="macro",
                                              labels=[0, 1, 2], zero_division=0)), 4),
+            "threshold": thr,
+            "trading_aktif": thr < NO_TRADE,
+            "kalibrasi": cal_table,
+            "test_trades": fold_trade.get("total_posisi", 0),
+            "test_roi_pct": fold_trade["roi_pct"],
+            "test_sharpe": fold_trade["sharpe_ratio"],
+            "test_max_dd_pct": fold_trade["max_drawdown_pct"],
+            "buy_hold_pct": fold_trade["buy_hold_return_pct"],
         }
         info.append(rec)
         if verbose:
-            print(f"      -> accuracy {rec['accuracy']:.4f} | "
-                  f"balanced {rec['balanced_accuracy']:.4f} | "
-                  f"F1 macro {rec['f1_macro']:.4f}")
+            thr_txt = f"{thr:.2f}" if thr < NO_TRADE else "TIDAK TRADING (tanpa edge di validasi)"
+            print(f"      -> accuracy {rec['accuracy']:.4f} | balanced "
+                  f"{rec['balanced_accuracy']:.4f} | threshold {thr_txt}")
+            print(f"      -> trading test: {rec['test_trades']} posisi | ROI "
+                  f"{rec['test_roi_pct']:+.2f}% | Sharpe {rec['test_sharpe']:.2f} | "
+                  f"MDD {rec['test_max_dd_pct']:.2f}% | buy&hold {rec['buy_hold_pct']:+.2f}%")
 
     if not frames:
         raise RuntimeError("Walk-forward tidak menghasilkan prediksi apa pun.")
@@ -194,4 +250,9 @@ def summarize_folds(info: list[dict]) -> dict:
         "balanced_accuracy_mean": round(float(bal.mean()), 4),
         "f1_macro_mean": round(float(f1.mean()), 4),
         "stabil": bool(acc.std() < 0.05),
+        "fold_profit": int(sum(1 for r in info if r.get("test_roi_pct", 0) > 0)),
+        "fold_trading_aktif": int(sum(1 for r in info if r.get("trading_aktif", True))),
+        "threshold_median": float(np.median([r["threshold"] for r in info
+                                             if r.get("threshold", 0) < NO_TRADE]))
+        if any(r.get("threshold", 0) < NO_TRADE for r in info) else NO_TRADE,
     }

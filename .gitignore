@@ -6,7 +6,7 @@ env/
 .ipynb_checkpoints/
 
 # data & keluaran (jangan di-commit, bisa dibuat ulang)
-data/*.csv
+data/*
 artifacts/*
 reports/*
 logs/*

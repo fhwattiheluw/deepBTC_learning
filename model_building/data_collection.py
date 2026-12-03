@@ -7,7 +7,8 @@ CSV, dan mengembalikan DataFrame yang sudah bersih & terurut waktu.
 Urutan sumber pada mode "auto":
     1. Binance REST  /api/v3/klines   (paling akurat untuk BTCUSDT, tanpa API key)
     2. Yahoo Finance /v8/finance/chart (fallback bila Binance diblokir/geo-block)
-    3. Synthetic generator             (hanya untuk uji pipeline, BUKAN data real)
+    3. Bitstamp BTC/USD via GitHub     (data real per menit, diperbarui harian)
+    4. Synthetic generator             (hanya untuk uji pipeline, BUKAN data real)
 
 Jalankan mandiri:
     python model_building/data_collection.py --days 720 --interval 1h
@@ -32,6 +33,10 @@ import requests
 
 from shared.config import Config, DATA_DIR
 
+BITSTAMP_GH = "https://raw.githubusercontent.com/ff137/bitstamp-btcusd-minute-data/main/data"
+BITSTAMP_LATEST = f"{BITSTAMP_GH}/updates/btcusd_bitstamp_1min_latest.csv"
+BITSTAMP_BULK = f"{BITSTAMP_GH}/historical/btcusd_bitstamp_1min_2012-2025.csv.gz"
+BITSTAMP_BULK_END = pd.Timestamp("2025-01-07", tz="UTC")
 BINANCE_URL = "https://api.binance.com/api/v3/klines"
 BINANCE_URL_ALT = "https://data-api.binance.vision/api/v3/klines"
 YAHOO_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
@@ -124,7 +129,56 @@ def fetch_yahoo(symbol: str, interval: str, days: int,
 
 
 # ======================================================================
-# Sumber 3: Synthetic (untuk uji pipeline tanpa internet)
+# Sumber 3: Bitstamp BTC/USD per menit yang di-hosting di GitHub
+# ======================================================================
+def _download(url: str, dest, timeout: int = 600) -> None:
+    with requests.get(url, headers=HEADERS, timeout=timeout, stream=True) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as fh:
+            for chunk in r.iter_content(chunk_size=1 << 20):
+                fh.write(chunk)
+
+
+def fetch_bitstamp_github(interval: str, days: int) -> pd.DataFrame:
+    """
+    Data BTC/USD 1 menit dari Bitstamp (repo publik ff137/bitstamp-btcusd-minute-data,
+    diperbarui harian), lalu di-resample ke `interval`. Berguna bila API bursa
+    diblokir. File mentah di-cache di data/ (latest ~55 MB, bulk ~90 MB).
+    """
+    start = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=days)
+    raw_dir = DATA_DIR / "bitstamp_raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    latest = raw_dir / "btcusd_1min_latest.csv"
+    if not latest.exists() or (time.time() - latest.stat().st_mtime) > 86_400:
+        print("   mengunduh update harian Bitstamp (~55 MB) ...")
+        _download(BITSTAMP_LATEST, latest)
+    parts = [latest]
+    if start < BITSTAMP_BULK_END:
+        bulk = raw_dir / "btcusd_1min_2012_2025.csv.gz"
+        if not bulk.exists():
+            print("   mengunduh arsip historis Bitstamp (~90 MB) ...")
+            _download(BITSTAMP_BULK, bulk)
+        parts.insert(0, bulk)
+
+    start_s = int(start.timestamp())
+    frames = []
+    for f in parts:
+        m = pd.read_csv(f)
+        frames.append(m[m["timestamp"] >= start_s])
+    m = (pd.concat(frames, ignore_index=True)
+           .drop_duplicates("timestamp").sort_values("timestamp"))
+    m.index = pd.to_datetime(m["timestamp"], unit="s", utc=True)
+    rule = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
+            "1h": "1h", "2h": "2h", "4h": "4h", "1d": "1D"}[interval]
+    out = (m.resample(rule).agg({"open": "first", "high": "max", "low": "min",
+                                 "close": "last", "volume": "sum"})
+             .dropna().reset_index(names="timestamp"))
+    return out
+
+
+# ======================================================================
+# Sumber 4: Synthetic (untuk uji pipeline tanpa internet)
 # ======================================================================
 def fetch_synthetic(interval: str, days: int, seed: int = 7) -> pd.DataFrame:
     """
@@ -203,9 +257,34 @@ def quality_report(df: pd.DataFrame) -> dict:
 # ======================================================================
 # API utama
 # ======================================================================
+def _cache_usable(cache, cfg: Config, verbose: bool) -> bool:
+    """
+    Cache hanya dipakai bila (1) berasal dari sumber yang sama, (2) mencakup
+    seluruh periode `history_days` yang diminta, dan (3) masih segar (< 1 hari).
+    Tanpa pengecekan ini, mengganti --source atau --days diam-diam diabaikan.
+    """
+    if not cache.exists():
+        return False
+    try:
+        ts = pd.read_csv(cache, usecols=["timestamp"])["timestamp"]
+        first = pd.to_datetime(ts.iloc[0], utc=True)
+        last = pd.to_datetime(ts.iloc[-1], utc=True)
+    except Exception:                                   # noqa: BLE001
+        return False
+    now = pd.Timestamp.now(tz="UTC")
+    need_start = now - pd.Timedelta(days=cfg.history_days) + pd.Timedelta(days=2)
+    fresh = (now - last) < pd.Timedelta(days=1)
+    covers = first <= need_start
+    if verbose and not (fresh and covers):
+        why = "kedaluwarsa" if not fresh else "tidak mencakup periode yang diminta"
+        print(f"[1/5] Data Collection — cache {cache.name} {why}, unduh ulang")
+    return fresh and covers
+
+
 def collect(cfg: Config, use_cache: bool = True, verbose: bool = True) -> pd.DataFrame:
     """Kembalikan DataFrame OHLCV siap pakai; otomatis cache ke data/*.csv."""
-    cache = DATA_DIR / f"{cfg.symbol}_{cfg.interval}.csv"
+    # cache dikunci per sumber: data Binance, Yahoo, dan Bitstamp tidak tercampur
+    cache = DATA_DIR / f"{cfg.symbol}_{cfg.interval}_{cfg.source}.csv"
 
     if cfg.source == "csv":
         if not cfg.csv_path:
@@ -213,14 +292,17 @@ def collect(cfg: Config, use_cache: bool = True, verbose: bool = True) -> pd.Dat
         df = pd.read_csv(cfg.csv_path)
         df.columns = [c.lower() for c in df.columns]
         used = f"csv:{cfg.csv_path}"
-    elif use_cache and cache.exists():
+    elif cfg.source != "synthetic" and use_cache and _cache_usable(cache, cfg, verbose):
         df = pd.read_csv(cache)
+        df = df[pd.to_datetime(df["timestamp"], utc=True)
+                >= pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=cfg.history_days)]
         used = f"cache:{cache.name}"
         if verbose:
             print(f"[1/5] Data Collection — memakai cache {cache.name}")
     else:
-        order = {"auto": ["binance", "yahoo", "synthetic"],
+        order = {"auto": ["binance", "yahoo", "bitstamp", "synthetic"],
                  "binance": ["binance"], "yahoo": ["yahoo"],
+                 "bitstamp": ["bitstamp"],
                  "synthetic": ["synthetic"]}[cfg.source]
         df, used = None, "none"
         for src in order:
@@ -231,6 +313,8 @@ def collect(cfg: Config, use_cache: bool = True, verbose: bool = True) -> pd.Dat
                     df = fetch_binance(cfg.symbol, cfg.interval, cfg.history_days)
                 elif src == "yahoo":
                     df = fetch_yahoo(cfg.yf_symbol, cfg.interval, min(cfg.history_days, 729))
+                elif src == "bitstamp":
+                    df = fetch_bitstamp_github(cfg.interval, cfg.history_days)
                 else:
                     df = fetch_synthetic(cfg.interval, cfg.history_days)
                 used = src
@@ -241,7 +325,7 @@ def collect(cfg: Config, use_cache: bool = True, verbose: bool = True) -> pd.Dat
             raise RuntimeError("Semua sumber data gagal.")
 
     df = clean_ohlcv(df, cfg.interval)
-    if used not in ("synthetic",) and not used.startswith("cache"):
+    if used not in ("synthetic", "none") and not used.startswith(("cache", "csv")):
         df.to_csv(cache, index=False)
 
     if verbose:
@@ -264,7 +348,7 @@ if __name__ == "__main__":
     ap.add_argument("--interval", default="1h")
     ap.add_argument("--days", type=int, default=720)
     ap.add_argument("--source", default="auto",
-                    choices=["auto", "binance", "yahoo", "synthetic"])
+                    choices=["auto", "binance", "yahoo", "bitstamp", "synthetic"])
     ap.add_argument("--no-cache", action="store_true")
     a = ap.parse_args()
 

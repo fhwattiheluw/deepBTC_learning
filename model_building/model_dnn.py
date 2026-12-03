@@ -103,8 +103,10 @@ class DNNModel:
     """Model DNN klasifikasi arah harga dengan backend yang bisa ditukar."""
 
     def __init__(self, cfg: Config, input_dim: int, backend: str | None = None,
-                 arch: str | None = None, seq_shape: tuple | None = None):
+                 arch: str | None = None, seq_shape: tuple | None = None,
+                 seed: int | None = None):
         self.cfg = cfg
+        self.seed = cfg.random_state if seed is None else int(seed)
         self.input_dim = int(input_dim)
         self.arch = arch or cfg.arch
         self.seq_shape = seq_shape
@@ -125,7 +127,7 @@ class DNNModel:
         from tensorflow import keras
         from tensorflow.keras import layers, regularizers
 
-        tf.random.set_seed(self.cfg.random_state)
+        keras.utils.set_random_seed(self.seed)
         reg = regularizers.l2(self.cfg.l2_reg)
 
         if self.arch == "cnn_bigru" and self.seq_shape is not None:
@@ -197,7 +199,7 @@ class DNNModel:
             early_stopping=True,
             n_iter_no_change=self.cfg.patience,
             validation_fraction=0.12,
-            random_state=self.cfg.random_state,
+            random_state=self.seed,
             verbose=False,
         )
 
@@ -226,7 +228,7 @@ class DNNModel:
             self.history = {k: [float(v) for v in vals]
                             for k, vals in hist.history.items()}
         else:
-            Xb, yb = oversample(X_train, y_train, self.cfg.random_state)
+            Xb, yb = oversample(X_train, y_train, self.seed)
             self.model = self._build_sklearn()
             self.model.fit(Xb, yb)
             self.history = {"loss": [float(v) for v in getattr(self.model, "loss_curve_", [])],
@@ -260,6 +262,7 @@ class DNNModel:
         meta = {"backend": self.backend, "arch": self.arch,
                 "input_dim": self.input_dim,
                 "seq_shape": list(self.seq_shape) if self.seq_shape else None,
+                "seed": self.seed,
                 "history": self.history}
         if self.backend == "keras":
             self.model.save(out_dir / "model.keras")
@@ -276,7 +279,8 @@ class DNNModel:
         meta = json.loads((out_dir / "model_meta.json").read_text(encoding="utf-8"))
         obj = cls(cfg, meta["input_dim"], backend=meta["backend"],
                   arch=meta.get("arch", "mlp"),
-                  seq_shape=tuple(meta["seq_shape"]) if meta.get("seq_shape") else None)
+                  seq_shape=tuple(meta["seq_shape"]) if meta.get("seq_shape") else None,
+                  seed=meta.get("seed"))
         if obj.backend == "keras":
             from tensorflow import keras
             obj.model = keras.models.load_model(out_dir / "model.keras")
@@ -284,4 +288,76 @@ class DNNModel:
             import joblib
             obj.model = joblib.load(out_dir / "model.joblib")
         obj.history = meta.get("history", {})
+        return obj
+
+
+# ============================================================== ensemble
+class DNNEnsemble:
+    """
+    Rata-rata probabilitas dari K model identik dengan seed berbeda.
+
+    Jaringan dalam pada data finansial (sinyal lemah, noise tinggi) sangat
+    sensitif terhadap inisialisasi bobot acak: dua kali training bisa memberi
+    sinyal yang cukup berbeda. Merata-ratakan beberapa model menurunkan varians
+    prediksi tanpa menambah bias — praktik standar di desk kuantitatif.
+    """
+
+    def __init__(self, cfg: Config, input_dim: int, backend: str | None = None,
+                 arch: str | None = None, seq_shape: tuple | None = None,
+                 n_members: int | None = None):
+        n = max(int(n_members or cfg.ensemble), 1)
+        self.cfg = cfg
+        self.members = [DNNModel(cfg, input_dim, backend=backend, arch=arch,
+                                 seq_shape=seq_shape,
+                                 seed=cfg.random_state + 1009 * k)
+                        for k in range(n)]
+
+    # atribut yang dibaca kode lain
+    @property
+    def arch(self) -> str:
+        return self.members[0].arch
+
+    @property
+    def backend(self) -> str:
+        return self.members[0].backend
+
+    @property
+    def history(self) -> dict:
+        return self.members[0].history
+
+    def fit(self, X_train, y_train, X_val=None, y_val=None, verbose: bool = False):
+        for k, m in enumerate(self.members):
+            m.fit(X_train, y_train, X_val, y_val, verbose=verbose and k == 0)
+            if verbose and len(self.members) > 1:
+                ep = len(m.history.get("loss", []))
+                print(f"      anggota ensemble {k+1}/{len(self.members)} selesai ({ep} epoch)")
+        return self
+
+    def predict_proba(self, X) -> np.ndarray:
+        return np.mean([m.predict_proba(X) for m in self.members], axis=0)
+
+    def predict(self, X) -> np.ndarray:
+        return self.predict_proba(X).argmax(axis=1)
+
+    def save(self, out_dir: Path | str) -> Path:
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for k, m in enumerate(self.members):
+            m.save(out_dir / f"member_{k}")
+        (out_dir / "ensemble_meta.json").write_text(
+            json.dumps({"n_members": len(self.members), "arch": self.arch,
+                        "backend": self.backend}, indent=2), encoding="utf-8")
+        return out_dir
+
+    @classmethod
+    def load(cls, out_dir: Path | str, cfg: Config) -> "DNNEnsemble":
+        out_dir = Path(out_dir)
+        meta_path = out_dir / "ensemble_meta.json"
+        obj = cls.__new__(cls)
+        obj.cfg = cfg
+        if meta_path.exists():
+            n = json.loads(meta_path.read_text(encoding="utf-8"))["n_members"]
+            obj.members = [DNNModel.load(out_dir / f"member_{k}", cfg) for k in range(n)]
+        else:                                    # artifact lama: satu model
+            obj.members = [DNNModel.load(out_dir, cfg)]
         return obj

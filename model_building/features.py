@@ -64,60 +64,169 @@ def stochastic_k(df: pd.DataFrame, period: int = 14) -> pd.Series:
     return (100 * (df["close"] - low) / (high - low).replace(0, np.nan)).fillna(50.0)
 
 
+def adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    """Average Directional Index — kekuatan tren (bukan arah)."""
+    up = df["high"].diff()
+    down = -df["low"].diff()
+    plus_dm = np.where((up > down) & (up > 0), up, 0.0)
+    minus_dm = np.where((down > up) & (down > 0), down, 0.0)
+    atr = average_true_range(df, period)
+    a = 1 / period
+    plus_di = 100 * pd.Series(plus_dm, index=df.index).ewm(alpha=a, adjust=False).mean() / atr
+    minus_di = 100 * pd.Series(minus_dm, index=df.index).ewm(alpha=a, adjust=False).mean() / atr
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    return dx.ewm(alpha=a, adjust=False).mean().fillna(0.0)
+
+
+# ======================================================================
+# Label triple-barrier (selaras dengan aturan eksekusi simulator)
+# ======================================================================
+def triple_barrier_labels(df: pd.DataFrame, atr: pd.Series, cfg: Config) -> np.ndarray:
+    """
+    Untuk setiap candle t (keputusan diambil saat close t):
+        entry  = open[t+1]
+        LONG   menang bila high >= entry + TP*ATR[t] SEBELUM low <= entry - SL*ATR[t]
+        SHORT  menang bila low  <= entry - TP*ATR[t] SEBELUM high >= entry + SL*ATR[t]
+        dalam jendela t+1 .. t+horizon.
+    Bila TP dan SL tersentuh di candle yang sama -> dianggap SL (konservatif,
+    sama dengan simulator). Karena TP >= SL, LONG dan SHORT tidak mungkin sama-
+    sama menang, sehingga label 3 kelas selalu terdefinisi:
+        2 = BUY/LONG menang, 0 = SELL/SHORT menang, 1 = HOLD (tidak ada yang menang).
+    Baris yang jendelanya melewati ujung data diberi -1 (dibuang).
+    """
+    o = df["open"].to_numpy(dtype="float64")
+    h = df["high"].to_numpy(dtype="float64")
+    l = df["low"].to_numpy(dtype="float64")
+    a = atr.to_numpy(dtype="float64")
+    n, H = len(df), cfg.horizon
+
+    entry = np.full(n, np.nan)
+    entry[:-1] = o[1:]
+    up_tp = entry + cfg.take_profit_atr * a
+    up_sl = entry - cfg.stop_loss_atr * a
+    dn_tp = entry - cfg.take_profit_atr * a
+    dn_sl = entry + cfg.stop_loss_atr * a
+
+    long_state = np.zeros(n, dtype="int8")    # 0 = belum, 1 = menang, -1 = kalah
+    short_state = np.zeros(n, dtype="int8")
+
+    for k in range(1, H + 1):
+        hk = np.full(n, np.nan)
+        lk = np.full(n, np.nan)
+        hk[:n - k] = h[k:]
+        lk[:n - k] = l[k:]
+
+        open_l = long_state == 0
+        sl_hit = open_l & (lk <= up_sl)
+        tp_hit = open_l & ~sl_hit & (hk >= up_tp)
+        long_state[sl_hit] = -1
+        long_state[tp_hit] = 1
+
+        open_s = short_state == 0
+        sl_hit = open_s & (hk >= dn_sl)
+        tp_hit = open_s & ~sl_hit & (lk <= dn_tp)
+        short_state[sl_hit] = -1
+        short_state[tp_hit] = 1
+
+    label = np.full(n, CLASS_FLAT, dtype="int64")
+    label[long_state == 1] = CLASS_LONG
+    label[short_state == 1] = CLASS_SHORT
+    label[n - H - 1:] = -1                       # jendela tidak lengkap
+    return label
+
+
 # ======================================================================
 # Pembentukan fitur
 # ======================================================================
-def build_features(df: pd.DataFrame, cfg: Config) -> tuple[pd.DataFrame, list[str]]:
-    """Tambahkan kolom fitur + ATR + label. Mengembalikan (df, feature_cols)."""
+def build_features(df: pd.DataFrame, cfg: Config,
+                   keep_unlabeled: bool = False) -> tuple[pd.DataFrame, list[str]]:
+    """
+    Tambahkan kolom fitur + ATR + label. Mengembalikan (df, feature_cols).
+
+    keep_unlabeled=True mempertahankan candle terakhir yang labelnya belum bisa
+    dihitung (masa depannya belum terjadi) — dipakai deployment untuk sinyal
+    terkini. Training SELALU memakai keep_unlabeled=False.
+    """
     d = df.copy().reset_index(drop=True)
-    close, high, low, vol = d["close"], d["high"], d["low"], d["volume"]
+    o, close, high, low, vol = d["open"], d["close"], d["high"], d["low"], d["volume"]
+    bpd = int(cfg.bars_per_day)
 
     feats: dict[str, pd.Series] = {}
-
-    # --- 1. momentum / return multi-horizon
+    atr = average_true_range(d, cfg.atr_period)
+    safe_atr = atr.replace(0, np.nan)
     logc = np.log(close)
-    for n in (1, 2, 3, 6, 12, 24):
-        feats[f"ret_{n}"] = logc.diff(n)
+    r1 = logc.diff()
+    rvol24 = r1.rolling(24).std()
 
-    # --- 2. posisi harga relatif terhadap moving average
-    for n in (7, 21, 50, 100):
+    # --- 1. ANATOMI CANDLE (bahan utama Conv1D untuk membaca pola candlestick)
+    #        dinormalisasi ATR sehingga pola di harga 20k dan 100k sebanding
+    body_top = np.maximum(o, close)
+    body_bot = np.minimum(o, close)
+    feats["c_body"] = ((close - o) / safe_atr).clip(-4, 4)
+    feats["c_upper_wick"] = ((high - body_top) / safe_atr).clip(0, 4)
+    feats["c_lower_wick"] = ((body_bot - low) / safe_atr).clip(0, 4)
+    feats["c_range"] = ((high - low) / safe_atr).clip(0, 6)
+    feats["c_clv"] = (((close - low) - (high - close))
+                      / (high - low).replace(0, np.nan)).fillna(0.0)   # -1..1
+    feats["c_gap"] = ((o - close.shift(1)) / safe_atr).clip(-3, 3)
+
+    # --- 2. momentum, dinormalisasi volatilitas (stasioner lintas rezim)
+    for n in (1, 3, 6, 12, 24, 72):
+        feats[f"ret_{n}"] = logc.diff(n)
+        feats[f"zret_{n}"] = (logc.diff(n) / (rvol24 * np.sqrt(n))).clip(-6, 6)
+
+    # --- 3. posisi harga relatif terhadap moving average (jangka pendek)
+    for n in (21, 50, 100):
         feats[f"close_sma_{n}"] = close / close.rolling(n).mean() - 1
     feats["ema_cross"] = (close.ewm(span=12, adjust=False).mean()
                           / close.ewm(span=26, adjust=False).mean() - 1)
 
-    # --- 3. oscillator
+    # --- 4. KONTEKS TIMEFRAME TINGGI (tren harian) — hanya data masa lalu
+    ema_fast = close.ewm(span=cfg.htf_fast_days * bpd, adjust=False).mean()
+    ema_slow = close.ewm(span=cfg.htf_slow_days * bpd, adjust=False).mean()
+    feats["htf_dist_fast"] = close / ema_fast - 1
+    feats["htf_dist_slow"] = close / ema_slow - 1
+    feats["htf_fast_slope"] = ema_fast.pct_change(bpd) * 100
+    feats["htf_slow_slope"] = ema_slow.pct_change(bpd) * 100
+    feats["htf_rsi"] = rsi(close, 14 * bpd) / 100.0           # ~RSI harian
+    d_hi = high.rolling(20 * bpd).max()
+    d_lo = low.rolling(20 * bpd).min()
+    feats["htf_range_pos"] = (close - d_lo) / (d_hi - d_lo).replace(0, np.nan)
+
+    # --- 5. oscillator
     feats["rsi_14"] = rsi(close, 14) / 100.0
     feats["stoch_14"] = stochastic_k(d, 14) / 100.0
-    _, _, hist = macd(close)
-    feats["macd_hist"] = hist / close
+    macd_line, macd_sig, hist = macd(close)
+    feats["macd_hist"] = hist / safe_atr
+    feats["macd_line"] = macd_line / safe_atr
     feats["bb_pctb"] = bollinger_pctb(close, 20)
+    feats["adx_14"] = adx(d, 14) / 100.0
 
-    # --- 4. volatilitas
-    atr = average_true_range(d, cfg.atr_period)
+    # --- 6. volatilitas & rezim
     feats["atr_pct"] = atr / close
-    feats["range_pct"] = (high - low) / close
     for n in (12, 24, 72):
-        feats[f"rvol_{n}"] = logc.diff().rolling(n).std()
-    feats["vol_ratio"] = (logc.diff().rolling(12).std()
-                          / logc.diff().rolling(72).std().replace(0, np.nan))
+        feats[f"rvol_{n}"] = r1.rolling(n).std()
+    feats["vol_ratio"] = r1.rolling(12).std() / r1.rolling(72).std().replace(0, np.nan)
+    # persentil ATR dalam 30 hari terakhir: 0 = paling tenang, 1 = paling liar
+    feats["atr_regime"] = (atr / close).rolling(30 * bpd).rank(pct=True)
 
-    # --- 5. volume
+    # --- 7. volume
     v_ma = vol.rolling(24).mean()
     v_sd = vol.rolling(24).std().replace(0, np.nan)
     feats["vol_z"] = ((vol - v_ma) / v_sd).clip(-5, 5)
     feats["vol_trend"] = vol.rolling(6).mean() / v_ma.replace(0, np.nan) - 1
-    signed = np.sign(logc.diff()).fillna(0) * vol
+    signed = np.sign(r1).fillna(0) * vol
     feats["obv_slope"] = (signed.rolling(24).sum()
                           / v_ma.replace(0, np.nan).rolling(24).sum())
 
-    # --- 6. posisi dalam channel (Donchian)
+    # --- 8. struktur pasar (Donchian / jarak ke high-low)
     hh = high.rolling(24).max()
     ll = low.rolling(24).min()
     feats["donchian_pos"] = (close - ll) / (hh - ll).replace(0, np.nan)
     feats["dist_high_72"] = close / high.rolling(72).max() - 1
     feats["dist_low_72"] = close / low.rolling(72).min() - 1
 
-    # --- 7. musiman (siklus jam & hari) — penting untuk kripto 24/7
+    # --- 9. musiman (sesi Asia / Eropa / AS, akhir pekan)
     ts = pd.to_datetime(d["timestamp"], utc=True)
     hour, dow = ts.dt.hour, ts.dt.dayofweek
     feats["hour_sin"] = np.sin(2 * np.pi * hour / 24)
@@ -127,23 +236,30 @@ def build_features(df: pd.DataFrame, cfg: Config) -> tuple[pd.DataFrame, list[st
 
     out = pd.concat([d, pd.DataFrame(feats, index=d.index)], axis=1)
     out["atr"] = atr
+    # EMA lambat dipakai juga oleh filter tren pada simulator
+    out["trend_ema"] = ema_slow
 
-    # --- 8. LABEL: return masa depan `horizon` bar -> 3 kelas
-    fwd = (logc.shift(-cfg.horizon) - logc)
-    thr = cfg.label_threshold
+    # --- LABEL
+    fwd = logc.shift(-cfg.horizon) - logc
     out["fwd_return"] = fwd
-    out["label"] = np.select(
-        [fwd > thr, fwd < -thr],
-        [CLASS_LONG, CLASS_SHORT],
-        default=CLASS_FLAT,
-    ).astype("int64")
+    if cfg.label_mode == "triple_barrier":
+        out["label"] = triple_barrier_labels(d, atr, cfg)
+    else:
+        thr = cfg.label_threshold
+        lab = np.select([fwd > thr, fwd < -thr], [CLASS_LONG, CLASS_SHORT],
+                        default=CLASS_FLAT).astype("int64")
+        lab[fwd.isna().to_numpy()] = -1
+        out["label"] = lab
 
     feature_cols = list(feats.keys())
 
-    # bersihkan: buang warm-up indikator (NaN) dan ekor tanpa label
+    # warm-up: EMA timeframe tinggi butuh histori agar tidak bias
+    warmup = max(cfg.htf_fast_days * bpd, 30 * bpd, 100)
     out = out.replace([np.inf, -np.inf], np.nan)
-    out = out.iloc[:-cfg.horizon] if cfg.horizon > 0 else out
-    out = out.dropna(subset=feature_cols + ["label", "atr"]).reset_index(drop=True)
+    out = out.iloc[warmup:]
+    if not keep_unlabeled:
+        out = out[out["label"] >= 0]
+    out = out.dropna(subset=feature_cols + ["atr"]).reset_index(drop=True)
 
     return out, feature_cols
 

@@ -29,6 +29,26 @@ tidak pernah melihat data masa depan (*data leakage*).
 
 ---
 
+## Desain dari sudut pandang trader
+
+Arsitektur jaringan hanyalah sebagian kecil dari sistem trading yang menguntungkan.
+Bagian yang paling menentukan justru apa yang dipelajari model, kapan agen boleh
+masuk pasar, dan berapa besar risikonya. Rinciannya:
+
+| Komponen | Apa yang dilakukan | Kenapa penting |
+|---|---|---|
+| **Label triple-barrier** | Label = apakah TP (3×ATR) tersentuh sebelum SL (2×ATR) dalam 24 jam, dengan entry di open candle berikutnya | Model belajar persis hal yang menentukan untung-rugi agen, bukan sekadar "naik/turun 0,4% dalam 6 jam" |
+| **Anatomi candle** | Body, upper/lower wick, range, close-location, gap — dinormalisasi ATR | Bahan baku Conv1D untuk membaca pola candlestick; pola di harga 20k dan 100k jadi sebanding |
+| **Konteks timeframe tinggi** | Jarak ke EMA 20/50 hari, kemiringannya, RSI harian, posisi dalam range 20 hari | Setup di 1 jam bermakna beda saat tren harian naik vs turun |
+| **Rezim volatilitas** | ADX, persentil ATR 30 hari, return ternormalisasi volatilitas | Model tahu sedang di pasar tenang atau liar |
+| **Ensemble seed** | Rata-rata K model dengan inisialisasi berbeda | Meredam varians — dua training CNN-BiGRU bisa memberi sinyal cukup berbeda |
+| **Kalibrasi threshold per fold** | Threshold dipilih di blok validasi berdasarkan SQN; fold tanpa edge → tidak trading | Tidak ada threshold hasil "ngintip" data test; tidak ada edge, tidak masuk pasar |
+| **Sizing berbasis risiko** | Ukuran posisi dihitung agar SL = 1% ekuitas | Volatilitas tinggi → posisi kecil; satu loss tidak pernah menghancurkan akun |
+| **SL/TP tetap = definisi label** | Eksekusi memakai SL 2×ATR dan TP 3×ATR yang sama dengan label; breakeven/trailing tersedia tetapi nonaktif | Model memprediksi persis hal yang dialami agen. Breakeven di 1R dengan TP di 1,5R memotong banyak posisi yang seharusnya kena TP |
+| **Cooldown** | Jeda 6 candle setelah stop loss | Mencegah "revenge trading" di pasar sideways |
+| **Filter tren** | BUY hanya di atas EMA 50 hari, SELL hanya di bawah | "Trade with the trend" |
+| **Satu aturan keputusan** | Simulator, kalibrasi, dan sinyal live memakai fungsi `decide()` yang sama | Yang di-backtest = yang dijalankan di live |
+
 ## Struktur folder
 
 Proyek dipisah menjadi dua folder kerja + satu folder modul bersama:
@@ -49,6 +69,7 @@ deepBTC_learning/
 │
 ├── shared/                # dipakai kedua folder di atas
 │   ├── config.py              Konfigurasi terpusat (semua parameter)
+│   ├── backtest.py            Mesin eksekusi agen + manajemen risiko + metrik
 │   ├── drift.py               Perhitungan PSI & baseline distribusi
 │   └── viz.py                 Gaya grafik laporan
 │
@@ -67,9 +88,9 @@ tidak pernah berbeda.
 | Tahap | Lokasi | Isi |
 |---|---|---|
 | 1. Pengumpulan Data | `model_building/data_collection.py` | Unduh OHLCV dari Binance (fallback Yahoo Finance), pembersihan, deteksi gap, cache CSV |
-| 2. Pra-pemrosesan & Feature Engineering | `model_building/features.py` | 31 fitur teknikal (RSI, MACD, Bollinger %B, ATR, Donchian, volatilitas, volume, musiman), label 3 kelas, scaling, windowing, split kronologis + purge |
-| 3. Deep Neural Network | `model_building/model_dnn.py` | **CNN-BiGRU**: Conv1D(64) → Conv1D(128) → BiGRU(96) → BiGRU(48) → Dense(64) → softmax 3 kelas, dengan BatchNorm + Dropout + L2. Alternatif: `lstm`, `mlp`; fallback scikit-learn MLP bila TensorFlow tidak ada |
-| 4. Evaluasi Model | `model_building/walk_forward.py`, `train_model.py` | **Walk-Forward Validation** (expanding/rolling + purge gap), akurasi per fold & kestabilan antar fold, confusion matrix OOS, **edge sinyal** (nilai ekonomi prediksi) |
+| 2. Pra-pemrosesan & Feature Engineering | `model_building/features.py` | 50 fitur: anatomi candle, momentum ternormalisasi volatilitas, konteks timeframe harian, RSI, MACD, ADX, Bollinger %B, ATR & rezim volatilitas, volume, struktur pasar, musiman; **label triple-barrier**; scaling, windowing, purge |
+| 3. Deep Neural Network | `model_building/model_dnn.py` | **CNN-BiGRU** (ensemble K seed): Conv1D(64) → Conv1D(128) → BiGRU(96) → BiGRU(48) → Dense(64) → softmax 3 kelas, dengan BatchNorm + Dropout + L2. Alternatif: `lstm`, `mlp`; fallback scikit-learn MLP bila TensorFlow tidak ada |
+| 4. Evaluasi Model | `model_building/walk_forward.py`, `train_model.py` | **Walk-Forward Validation** (expanding/rolling + purge gap), kalibrasi threshold di validasi tiap fold (SQN), ROI/Sharpe/MDD per fold, confusion matrix OOS |
 | 5. Deployment & Monitoring | `develop/deployment.py`, `develop/monitoring.py` | Simpan/muat artifact, hasilkan sinyal + level SL/TP, pantau data drift (PSI) & performance decay |
 | **Simulasi trading** | `develop/simulate_trading.py` | Backtest bar-per-bar dengan fee, slippage, stop loss, take profit, laporan PnL lengkap |
 
@@ -107,8 +128,11 @@ python model_building/train_model.py --wf-scheme rolling --n-folds 8
 python model_building/train_model.py --arch lstm
 python model_building/train_model.py --arch mlp --validation holdout
 
+# bila API bursa diblokir: data BTC/USD asli Bitstamp yang di-hosting di GitHub
+python model_building/train_model.py --source bitstamp --days 2162
+
 # uji pipeline tanpa internet (data sintetis — bukan data real)
-python model_building/train_model.py --source synthetic --days 400 --epochs 25
+python model_building/train_model.py --source synthetic --days 400 --epochs 2 --ensemble 1
 ```
 
 Keluaran → `artifacts/` (model final, scaler, config, metrics, reference_stats,
@@ -191,24 +215,94 @@ python develop/monitoring.py --performance   # akurasi bergulir dari log prediks
 
 ## Parameter penting
 
+**Training** (`model_building/train_model.py`)
+
 | Parameter | Default | Keterangan |
 |---|---|---|
-| `--horizon` | 6 | Memprediksi return 6 bar ke depan |
-| `--threshold` (training) | 0.004 | Ambang return untuk melabeli LONG/SHORT (0,4%) |
-| `--lookback` | 24 | Jumlah bar histori per sampel |
-| `--threshold` (simulasi) | 0.45 | Probabilitas minimum untuk membuka posisi |
-| `--stop-loss-atr` | 2.0 | Stop loss = 2 × ATR dari harga entry |
-| `--take-profit-atr` | 3.0 | Take profit = 3 × ATR |
-| `--risk` | 0.25 | Porsi ekuitas per posisi |
-| `--max-hold` | 24 | Tutup paksa setelah 24 bar |
 | `--arch` | `cnn_bigru` | Arsitektur: `cnn_bigru`, `lstm`, atau `mlp` |
+| `--lookback` | 48 | Jumlah candle per sampel input (2 hari pada 1h) |
+| `--label-mode` | `triple_barrier` | `triple_barrier` atau `fixed_horizon` (cara lama) |
+| `--horizon` | 24 | Batas waktu triple-barrier = batas lama posisi |
+| `--stop-loss-atr` / `--take-profit-atr` | 2.0 / 3.0 | Barrier label **dan** SL/TP eksekusi (R:R 1,5) |
+| `--ensemble` | 3 | Jumlah model per ensemble |
 | `--validation` | `walkforward` | `walkforward` (disarankan) atau `holdout` |
 | `--n-folds` | 5 | Jumlah fold walk-forward |
 | `--wf-scheme` | `expanding` | `expanding` (anchored) atau `rolling` (sliding) |
-| `--signals` | `auto` | Sumber sinyal simulasi: `walkforward` / `model` |
+| `--epochs` / `--patience` | 60 / 6 | Batas epoch & early stopping |
 
-Bila jumlah posisi terlalu banyak dan biaya fee menggerus modal, **naikkan
-`--threshold`** (misal 0.55–0.65) dan/atau perbesar `--max-hold`.
+**Simulasi** (`develop/simulate_trading.py`)
+
+| Parameter | Default | Keterangan |
+|---|---|---|
+| `--signals` | `auto` | `walkforward` (prediksi OOS) atau `model` (model final) |
+| `--sizing` | `risk` | `risk` = rugi saat SL tetap; `fixed` = notional tetap |
+| `--risk-pct` | 0.01 | Risiko per posisi (1% ekuitas) |
+| `--threshold` | hasil kalibrasi | Paksa satu threshold untuk semua fold |
+| `--min-edge` | 0.05 | p(arah) harus melebihi p(arah lawan) sebanyak ini |
+| `--breakeven-r` | 0 (off) | Pindah SL ke entry setelah +nR |
+| `--trail-atr` | 0 (off) | Trailing stop n×ATR setelah breakeven |
+| `--cooldown` | 6 | Jeda candle setelah kena stop loss |
+| `--no-trend-filter` | – | Matikan filter tren EMA 50 hari |
+| `--no-short` | – | Hanya posisi BUY |
+
+Mengubah parameter simulasi lalu memilih yang hasil backtest-nya paling bagus
+adalah bentuk overfitting ke data test. Tetapkan parameter dari prinsip
+manajemen risiko, bukan dari hasil backtest.
+
+---
+
+## Hasil pengujian di data BTC asli
+
+Data: BTC/USD per jam dari Bitstamp, Jan 2021 → Des 2026 (51.883 candle).
+Walk-forward 4 fold; periode out-of-sample **2 Mar 2025 → 1 Des 2026**, saat
+BTC turun dari ~94rb ke ~59rb. Modal 10.000 USDT, fee 0,04% + slippage 0,02%
+per sisi. Semua angka di bawah berasal dari prediksi yang tidak pernah dilihat
+model saat training.
+
+| | Versi sebelumnya | Versi sekarang |
+|---|---|---|
+| ROI | −10,81% | **+3,79%** |
+| Sharpe Ratio | −1,12 | **+0,35** |
+| Maximum Drawdown | −14,20% | **−7,71%** |
+| Jumlah posisi | 230 | 93 |
+| Profit factor | 0,80 | 1,09 |
+| Edge sinyal arah (return BUY − SELL) | −0,006% | **+0,127%** |
+| Buy & Hold di periode sama | −29,70% (MDD −55,84%) | −29,70% (MDD −55,84%) |
+
+Per fold (strategi vs buy & hold): +0,66% vs +36,21% · −1,89% vs −18,63% ·
+−0,19% vs −36,27% · +5,30% vs −0,60%.
+
+![ROI per fold](docs/img/walkforward_folds_btc_2025_2026.png)
+![Kurva ekuitas](docs/img/equity_curve_btc_2025_2026.png)
+
+**Cara membaca hasil ini dengan jujur:**
+
+* Perbaikan terbesar adalah **pelindungan modal**: drawdown −7,7% saat BTC
+  jatuh −55,8% dari puncaknya. Agen hanya berada di pasar ~5% dari waktu.
+* Edge-nya **nyata tetapi tipis**. SQN ≈ 0 dan hanya 2 dari 4 fold yang untung;
+  sebagian besar profit datang dari fold 4. Ini belum layak untuk modal
+  sungguhan — perlakukan sebagai titik awal riset, bukan sistem siap pakai.
+* Model lama terlihat lebih "akurat" (balanced accuracy 0,41) tetapi edge
+  arahnya nol: ia pintar menebak kapan pasar *diam*, bukan *ke mana* pasar
+  bergerak. Akurasi klasifikasi bukan ukuran profitabilitas.
+* Manajemen risiko saja (diuji di atas prediksi model lama) mengubah −12,5%
+  menjadi ~0% dengan drawdown −6,8%. Ia menyelamatkan modal, tetapi tidak
+  menciptakan edge — edge harus datang dari model.
+* Sisi BUY untung (+989 USDT, win rate 52,7%), sisi SELL rugi (−610 USDT,
+  win rate 34,2%) walaupun pasar sedang turun. Ini temuan dari data test,
+  jadi **tidak** dipakai untuk mengubah default.
+
+Reproduksi (butuh ~35 menit di 2 CPU, lebih cepat di mesin dengan GPU/CPU lebih banyak):
+
+```bash
+python model_building/train_model.py --source bitstamp --days 2162 --n-folds 4
+python develop/simulate_trading.py
+```
+
+**Langkah riset berikutnya yang disarankan:** filter biaya-terhadap-risiko
+(lewati setup bila fee + slippage > ~15% dari jarak stop loss — di pasar tenang
+biaya bisa memakan seperempat R), data tambahan seperti funding rate dan open
+interest futures, dan forward test (paper trading) minimal 3 bulan.
 
 ---
 
@@ -221,6 +315,11 @@ Bila jumlah posisi terlalu banyak dan biaya fee menggerus modal, **naikkan
   dengan data sebelum blok uji, dengan *purge gap* sebesar horizon label di
   antara blok sehingga label sampel train tidak pernah dihitung dari candle
   yang masuk blok uji.
+* **ATR saat keputusan** — jarak SL/TP memakai ATR candle sinyal (sudah
+  diketahui saat close), bukan ATR candle entry yang belum selesai.
+* **Threshold tanpa ngintip** — threshold probabilitas dipilih di blok validasi
+  tiap fold, tidak pernah di blok test.
+* **Gap realistis** — bila harga membuka melewati stop, eksekusi di harga open.
 * **Conv1D causal** — konvolusi memakai padding `causal`, jadi tiap posisi
   waktu hanya melihat candle sebelumnya. Arah mundur pada BiGRU tetap sah
   karena hanya membaca ulang candle di dalam window yang seluruhnya berada

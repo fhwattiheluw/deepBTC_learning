@@ -28,9 +28,10 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from shared.backtest import decide, position_size
 from shared.config import ARTIFACT_DIR, CLASS_NAMES, CLASS_LONG, CLASS_SHORT, Config
 from model_building.features import build_features, transform_live
-from model_building.model_dnn import DNNModel, needs_sequence
+from model_building.model_dnn import DNNEnsemble, needs_sequence
 from develop.monitoring import log_prediction
 
 
@@ -43,7 +44,7 @@ def load_bundle(artifact_dir: Path | str = ARTIFACT_DIR) -> dict:
         raise FileNotFoundError(
             f"{cfg_path} tidak ditemukan. Jalankan 'python model_building/train_model.py' lebih dulu.")
     cfg = Config.load(cfg_path)
-    model = DNNModel.load(artifact_dir, cfg)
+    model = DNNEnsemble.load(artifact_dir, cfg)
     scaler = joblib.load(artifact_dir / "scaler.joblib")
     meta = {}
     mp = artifact_dir / "metrics.json"
@@ -58,7 +59,8 @@ def predict_frame(bundle: dict, df_raw: pd.DataFrame) -> pd.DataFrame:
     Kembalikan DataFrame: timestamp, OHLC, atr, p_short, p_flat, p_long, signal.
     """
     cfg: Config = bundle["cfg"]
-    df_feat, feature_cols = build_features(df_raw, cfg)
+    # keep_unlabeled=True: candle terbaru tetap ikut (labelnya belum diketahui)
+    df_feat, feature_cols = build_features(df_raw, cfg, keep_unlabeled=True)
 
     missing = [c for c in cfg.feature_cols if c not in df_feat.columns]
     if missing:
@@ -71,33 +73,40 @@ def predict_frame(bundle: dict, df_raw: pd.DataFrame) -> pd.DataFrame:
     proba = bundle["model"].predict_proba(X)
 
     out = df_feat.iloc[idx][["timestamp", "open", "high", "low", "close",
-                             "volume", "atr", "label", "fwd_return"]].copy()
+                             "volume", "atr", "trend_ema", "label",
+                             "fwd_return"]].copy()
     out = out.reset_index(drop=True)
     out["p_short"] = proba[:, 0]
     out["p_flat"] = proba[:, 1]
     out["p_long"] = proba[:, 2]
     out["pred_label"] = proba.argmax(axis=1)
     out["confidence"] = proba.max(axis=1)
+    out["threshold"] = cfg.prob_threshold
     return out
 
 
-def to_signal(row: pd.Series, cfg: Config) -> dict:
-    """Ubah satu baris prediksi menjadi instruksi trading + level risiko."""
+def to_signal(row: pd.Series, cfg: Config, equity: float | None = None) -> dict:
+    """Ubah satu baris prediksi menjadi instruksi trading + level risiko + ukuran posisi."""
     price = float(row["close"])
     atr = float(row["atr"])
     p_long, p_short = float(row["p_long"]), float(row["p_short"])
+    equity = cfg.initial_capital if equity is None else equity
 
-    if p_long >= cfg.prob_threshold and p_long >= p_short:
-        side, conf = "BUY", p_long
+    sig = decide(row, cfg)
+    if sig is not None and sig[0] == "BUY":
+        side, conf = sig
         sl = price - cfg.stop_loss_atr * atr
         tp = price + cfg.take_profit_atr * atr
-    elif cfg.allow_short and p_short >= cfg.prob_threshold:
-        side, conf = "SELL", p_short
+    elif sig is not None:
+        side, conf = sig
         sl = price + cfg.stop_loss_atr * atr
         tp = price - cfg.take_profit_atr * atr
     else:
         side, conf = "HOLD", float(row["p_flat"])
         sl = tp = float("nan")
+    qty = position_size(equity, price, atr, cfg) if side != "HOLD" else 0.0
+    trend = ("naik" if price > float(row["trend_ema"]) else "turun") \
+        if "trend_ema" in row.index and pd.notna(row["trend_ema"]) else "-"
 
     return {
         "timestamp": str(row["timestamp"]),
@@ -112,6 +121,11 @@ def to_signal(row: pd.Series, cfg: Config) -> dict:
         "stop_loss": None if np.isnan(sl) else round(sl, 2),
         "take_profit": None if np.isnan(tp) else round(tp, 2),
         "risk_pct": None if np.isnan(sl) else round(abs(price - sl) / price * 100, 2),
+        "qty_btc": round(qty, 6),
+        "notional_usdt": round(qty * price, 2),
+        "risk_usdt": round(qty * abs(price - sl), 2) if side != "HOLD" else 0.0,
+        "tren_50_hari": trend,
+        "threshold": round(float(row.get("threshold", cfg.prob_threshold)), 3),
     }
 
 
@@ -153,6 +167,9 @@ def main() -> None:
         if s["stop_loss"] is not None:
             print(f"{'':20}   stop loss {s['stop_loss']:,.2f} "
                   f"({s['risk_pct']}%)  take profit {s['take_profit']:,.2f}")
+            print(f"{'':20}   ukuran posisi {s['qty_btc']} BTC "
+                  f"(~{s['notional_usdt']:,.0f} USDT), risiko {s['risk_usdt']:,.2f} USDT"
+                  f"  | tren 50 hari: {s['tren_50_hari']}")
     print("\nCatatan: sinyal ini keluaran model statistik, bukan nasihat keuangan.")
 
 

@@ -30,14 +30,22 @@ class Config:
     yf_symbol: str = "BTC-USD"       # simbol fallback Yahoo Finance
     interval: str = "1h"             # 15m | 1h | 4h | 1d
     history_days: int = 720          # jumlah hari histori yang diambil
-    source: str = "auto"             # auto | binance | yahoo | synthetic | csv
+    source: str = "auto"             # auto | binance | yahoo | bitstamp | synthetic | csv
     csv_path: str = ""               # dipakai bila source="csv"
 
-    # ---------------- 2. Feature Engineering ----------------
-    lookback: int = 24               # jumlah bar histori per sampel (window)
-    horizon: int = 6                 # prediksi return n bar ke depan
-    label_threshold: float = 0.004   # ambang return untuk kelas LONG/SHORT (0.4%)
+    # ---------------- 2. Feature Engineering & Label ----------------
+    lookback: int = 48               # jumlah candle per sampel (2 hari pada 1h)
     atr_period: int = 14
+    htf_fast_days: int = 20          # konteks timeframe tinggi: tren 20 hari
+    htf_slow_days: int = 50          # konteks timeframe tinggi: tren 50 hari
+    # Label TRIPLE-BARRIER: untuk setiap candle t, bayangkan entry di OPEN t+1
+    # (persis seperti simulator). LONG = harga menyentuh TP (take_profit_atr x ATR)
+    # sebelum SL (stop_loss_atr x ATR) dalam `horizon` bar; SHORT = kebalikannya;
+    # HOLD = tidak ada yang menang. Jadi model belajar hal yang SAMA dengan yang
+    # menentukan untung-rugi agen, bukan sekadar arah return n bar.
+    label_mode: str = "triple_barrier"   # triple_barrier | fixed_horizon
+    horizon: int = 24                # batas vertikal barrier (= max_hold_bars)
+    label_threshold: float = 0.004   # hanya untuk label_mode="fixed_horizon"
 
     # ---------------- 3. Model DNN ----------------
     backend: str = "auto"            # auto | keras | sklearn
@@ -54,29 +62,51 @@ class Config:
     recurrent_dropout: float = 0.0   # >0 memperlambat training secara signifikan
     l2_reg: float = 1e-4
     learning_rate: float = 7e-4
-    batch_size: int = 128
-    epochs: int = 120
-    patience: int = 15
+    batch_size: int = 256
+    epochs: int = 60
+    patience: int = 6
     random_state: int = 42
+    ensemble: int = 3                # rata-rata probabilitas K model (seed berbeda)
 
     # ---------------- 4. Evaluasi / split ----------------
     validation: str = "walkforward"  # walkforward | holdout
     n_folds: int = 5                 # jumlah fold walk-forward
     wf_scheme: str = "expanding"     # expanding (anchored) | rolling (sliding)
     wf_val_ratio: float = 0.15       # porsi blok train yang dipakai sebagai validasi
-    train_ratio: float = 0.70        # dipakai bila validation="holdout"
+    train_ratio: float = 0.70        # blok in-sample awal (fold 1) / holdout
     val_ratio: float = 0.15          # sisanya = test (out-of-sample)
+    # threshold probabilitas dipilih ulang di BLOK VALIDASI tiap fold
+    # (tidak pernah melihat blok test) -> menghindari threshold hasil "ngintip"
+    calibrate_threshold: bool = True
+    threshold_grid: tuple = (0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70)
+    min_val_trades: int = 12         # threshold dgn transaksi < ini diabaikan
+    skip_no_edge: bool = True        # fold tanpa edge di validasi -> tidak trading
 
     # ---------------- 5. Simulasi trading ----------------
     initial_capital: float = 10_000.0
-    risk_per_trade: float = 0.25     # porsi ekuitas per posisi (0.25 = 25%)
     fee_rate: float = 0.0004         # 0.04% taker fee per sisi
     slippage: float = 0.0002         # 0.02% slippage per sisi
-    prob_threshold: float = 0.45     # probabilitas minimum untuk membuka posisi
+    prob_threshold: float = 0.50     # default; ditimpa hasil kalibrasi per fold
+    min_edge: float = 0.05           # p(arah) harus > p(arah lawan) + min_edge
     stop_loss_atr: float = 2.0       # stop loss = n x ATR dari harga entry
-    take_profit_atr: float = 3.0     # take profit = n x ATR dari harga entry
-    max_hold_bars: int = 24          # tutup paksa setelah n bar
+    take_profit_atr: float = 3.0     # take profit = n x ATR (R:R = 1.5)
+    max_hold_bars: int = 24          # tutup paksa setelah n bar (= horizon label)
     allow_short: bool = True         # izinkan posisi SELL (short)
+    # --- ukuran posisi (position sizing) ---
+    sizing: str = "risk"             # risk = risiko tetap % ekuitas; fixed = notional %
+    risk_pct: float = 0.01           # rugi maks per posisi bila SL kena (1% ekuitas)
+    max_notional: float = 1.0        # batas notional = 1.0 x ekuitas (tanpa leverage)
+    risk_per_trade: float = 0.25     # porsi ekuitas per posisi bila sizing="fixed"
+    # --- manajemen posisi ---
+    # Default NONAKTIF: label triple-barrier didefinisikan dengan SL/TP tetap,
+    # jadi eksekusi harus sama agar model memprediksi hal yang benar-benar
+    # dialami agen. Breakeven di 1R dengan TP di 1.5R juga memotong banyak
+    # posisi yang seharusnya mencapai TP. Aktifkan hanya bila TP diperlebar
+    # (mis. take_profit_atr >= 4) atau TP dimatikan dan diganti trailing.
+    breakeven_r: float = 0.0         # pindah SL ke harga entry setelah untung nR (0=off)
+    trail_atr: float = 0.0           # trailing stop n x ATR setelah breakeven (0=off)
+    cooldown_bars: int = 6           # jeda n bar setelah kena stop loss
+    trend_filter: bool = True        # long hanya di atas EMA 50 hari, short di bawah
 
     # ---------------- monitoring ----------------
     drift_psi_warn: float = 0.10
@@ -103,9 +133,12 @@ class Config:
     @classmethod
     def load(cls, path: Path | str) -> "Config":
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        data["hidden_units"] = tuple(data.get("hidden_units", (256, 128, 64)))
         known = {f for f in cls.__dataclass_fields__}
-        return cls(**{k: v for k, v in data.items() if k in known})
+        data = {k: v for k, v in data.items() if k in known}
+        for k, v in data.items():               # list JSON -> tuple seperti default
+            if isinstance(v, list) and k != "feature_cols":
+                data[k] = tuple(v)
+        return cls(**data)
 
 
 # label encoding dipakai di seluruh pipeline

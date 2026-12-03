@@ -23,9 +23,8 @@ Manajemen risiko ala trader profesional:
   * Trailing stop: setelah breakeven, SL mengikuti harga sejauh trail_atr x ATR.
   * Cooldown: setelah kena stop loss, jeda cooldown_bars candle (anti revenge
     trading di pasar sideways).
-  * Filter tren besar: BUY hanya bila harga di atas EMA tren (50 hari di 1h/4H,
-    200 hari di 1D, 52 minggu di 1W, 24 bulan di 1M), SELL hanya bila di
-    bawahnya ("trade with the trend").
+  * Filter tren timeframe tinggi: BUY hanya bila harga di atas EMA 50 hari,
+    SELL hanya bila di bawahnya ("trade with the trend").
   * Margin keyakinan: p(arah) harus melebihi p(arah lawan) + min_edge.
 """
 

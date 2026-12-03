@@ -77,9 +77,8 @@ def make_folds(n_rows: int, cfg: Config) -> list[Fold]:
         min_rows = int(need / (1 - cfg.train_ratio)) + 1
         raise ValueError(
             f"Data terlalu sedikit untuk walk-forward {cfg.n_folds} fold: hanya "
-            f"{n_rows} candle {cfg.interval} yang bisa dipakai (butuh >= {min_rows}). "
-            f"Pilihan: tambah --years (data Bitstamp tersedia sejak 2012), kurangi "
-            f"--n-folds, atau pakai timeframe yang lebih kecil.")
+            f"{n_rows} candle yang bisa dipakai (butuh >= {min_rows}). "
+            f"Tambah --years atau kurangi --n-folds.")
 
     test_size = remaining // cfg.n_folds
     folds: list[Fold] = []
@@ -100,7 +99,7 @@ def make_folds(n_rows: int, cfg: Config) -> list[Fold]:
         if train_end - in_sample_start < cfg.lookback + 50:
             raise ValueError(
                 f"Blok train fold {k+1} terlalu pendek ({train_end - in_sample_start} "
-                f"candle {cfg.interval}). Tambah --years atau pakai timeframe lebih kecil.")
+                f"candle). Tambah --years atau kurangi --n-folds.")
 
         folds.append(Fold(k=k + 1, train_start=in_sample_start, train_end=train_end,
                           val_start=val_start, val_end=in_sample_end,

@@ -11,7 +11,7 @@ Urutan sumber pada mode "auto":
     4. Synthetic generator             (hanya untuk uji pipeline, BUKAN data real)
 
 Jalankan mandiri:
-    python model_building/data_collection.py --timeframe 4H --years 8
+    python model_building/data_collection.py --years 8
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from shared.config import DATA_DIR, TIMEFRAMES, Config, interval_offset, normalize_interval
+from shared.config import Config, DATA_DIR
 
 BITSTAMP_GH = "https://raw.githubusercontent.com/ff137/bitstamp-btcusd-minute-data/main/data"
 BITSTAMP_LATEST = f"{BITSTAMP_GH}/updates/btcusd_bitstamp_1min_latest.csv"
@@ -44,8 +44,8 @@ YAHOO_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 OHLCV = ["open", "high", "low", "close", "volume"]
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; btc-dl-pipeline/1.0)"}
 
-def _freq(interval: str) -> str:
-    return TIMEFRAMES[normalize_interval(interval)]["freq"]
+# pipeline ini khusus timeframe 1 jam
+_INTERVAL_MS = {"1h": 3_600_000}
 
 
 # ======================================================================
@@ -53,11 +53,15 @@ def _freq(interval: str) -> str:
 # ======================================================================
 def fetch_binance(symbol: str, interval: str, days: int,
                   timeout: int = 20) -> pd.DataFrame:
-    """Ambil klines Binance secara paginasi (maks 1000 candle per request)."""
-    iv = TIMEFRAMES[normalize_interval(interval)]["binance"]
+    """Ambil klines Binance secara paginasi (limit 1000 bar per request)."""
+    step = _INTERVAL_MS.get(interval)
+    if step is None:
+        raise ValueError(f"interval tidak didukung: {interval}")
+
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - days * 86_400_000
     rows: list[list] = []
+    cursor = start_ms
     last_error: Exception | None = None
 
     for base_url in (BINANCE_URL, BINANCE_URL_ALT):
@@ -66,8 +70,8 @@ def fetch_binance(symbol: str, interval: str, days: int,
             while cursor < end_ms:
                 resp = requests.get(
                     base_url,
-                    params={"symbol": symbol, "interval": iv, "startTime": cursor,
-                            "endTime": end_ms, "limit": 1000},
+                    params={"symbol": symbol, "interval": interval,
+                            "startTime": cursor, "limit": 1000},
                     headers=HEADERS, timeout=timeout,
                 )
                 resp.raise_for_status()
@@ -75,9 +79,7 @@ def fetch_binance(symbol: str, interval: str, days: int,
                 if not batch:
                     break
                 rows.extend(batch)
-                # lanjut dari close_time + 1 ms: benar untuk interval tetap
-                # maupun 1M (panjang bulan berbeda-beda)
-                cursor = int(batch[-1][6]) + 1
+                cursor = int(batch[-1][0]) + step
                 if len(batch) < 1000:
                     break
                 time.sleep(0.25)  # hormati rate limit
@@ -103,18 +105,12 @@ def fetch_binance(symbol: str, interval: str, days: int,
 # ======================================================================
 def fetch_yahoo(symbol: str, interval: str, days: int,
                 timeout: int = 20) -> pd.DataFrame:
-    """Fallback Yahoo Finance. Interval 1h dibatasi ~730 hari; 4h tidak tersedia."""
-    tf = normalize_interval(interval)
-    iv = TIMEFRAMES[tf]["yahoo"]
-    if iv is None:
-        raise ValueError(f"Yahoo Finance tidak menyediakan timeframe {tf}")
-    if tf == "1h":
-        days = min(days, 729)
+    """Fallback Yahoo Finance. Catatan: interval 1h dibatasi ~730 hari."""
     end = int(time.time())
     start = end - days * 86_400
     resp = requests.get(
         YAHOO_URL.format(symbol=symbol),
-        params={"period1": start, "period2": end, "interval": iv,
+        params={"period1": start, "period2": end, "interval": interval,
                 "includePrePost": "false"},
         headers=HEADERS, timeout=timeout,
     )
@@ -176,29 +172,21 @@ def fetch_bitstamp_github(interval: str, days: int) -> pd.DataFrame:
     m = (pd.concat(frames, ignore_index=True)
            .drop_duplicates("timestamp").sort_values("timestamp"))
     m.index = pd.to_datetime(m["timestamp"], unit="s", utc=True)
-    return resample_minutes(m, interval)
+    return resample_minutes(m)
 
 
-def resample_minutes(m: pd.DataFrame, interval: str) -> pd.DataFrame:
+def resample_minutes(m: pd.DataFrame) -> pd.DataFrame:
     """
-    Gabungkan candle 1 menit menjadi candle `interval`, dengan batas candle
-    sama seperti Binance: 4h mulai 00/04/08.. UTC, 1D mulai 00:00 UTC,
-    1W mulai Senin 00:00 UTC, 1M mulai tanggal 1 00:00 UTC.
-    Candle pertama dan terakhir dibuang bila menitnya tidak lengkap.
+    Gabungkan candle 1 menit menjadi candle 1 jam (00:00, 01:00, ... UTC).
+    Data menit Bitstamp lengkap (menit kosong diisi candle datar), jadi hanya
+    candle PERTAMA dan TERAKHIR yang bisa terpotong (data mulai/berakhir di
+    tengah jam) — keduanya dibuang bila menitnya kurang dari 60.
     """
-    freq = _freq(interval)
-    how = {"open": "first", "high": "max", "low": "min", "close": "last",
-           "volume": "sum", "timestamp": "count"}
-    if freq.startswith("W-"):
-        agg = m.resample(freq, closed="left", label="left").agg(how)
-    else:
-        agg = m.resample(freq).agg(how)
-    def need(start):
-        return int(((start + interval_offset(interval)) - start) / pd.Timedelta("1min"))
-    # candle pertama & terakhir bisa terpotong (data mulai/berakhir di tengah candle)
-    if len(agg) and agg["timestamp"].iloc[-1] < need(agg.index[-1]):
+    agg = m.resample("1h").agg({"open": "first", "high": "max", "low": "min",
+                                "close": "last", "volume": "sum", "timestamp": "count"})
+    if len(agg) and agg["timestamp"].iloc[-1] < 60:
         agg = agg.iloc[:-1]
-    if len(agg) and agg["timestamp"].iloc[0] < need(agg.index[0]):
+    if len(agg) and agg["timestamp"].iloc[0] < 60:
         agg = agg.iloc[1:]
     return (agg.drop(columns="timestamp").dropna()
                .reset_index(names="timestamp"))
@@ -213,35 +201,30 @@ def fetch_synthetic(interval: str, days: int, seed: int = 7) -> pd.DataFrame:
     HANYA untuk menguji bahwa pipeline berjalan. Hasil backtest di atas data
     sintetis tidak punya arti ekonomi apa pun.
     """
-    tf = normalize_interval(interval)
     rng = np.random.default_rng(seed)
-    hours = 24 * 365 / TIMEFRAMES[tf]["bars_per_year"]        # jam per candle
-    n = max(int(days * 24 / hours), 10)
-    scale = np.sqrt(hours)                                    # volatilitas ~ akar waktu
+    step_ms = _INTERVAL_MS.get(interval, 3_600_000)
+    n = int(days * 86_400_000 / step_ms)
 
     # rezim tren bergantian
-    regime = np.repeat(rng.normal(0, 0.00035 * hours, size=max(n // 160, 1)), 160)[:n]
+    regime = np.repeat(rng.normal(0, 0.00035, size=max(n // 160, 1)), 160)[:n]
     if len(regime) < n:
         regime = np.pad(regime, (0, n - len(regime)))
 
     # volatilitas GARCH-like
     vol = np.empty(n)
-    vol[0] = 0.006 * scale
+    vol[0] = 0.006
     shock = rng.standard_normal(n)
-    floor = (1e-3 * scale) ** 2
     for i in range(1, n):
-        vol[i] = np.sqrt(floor + 0.90 * vol[i - 1] ** 2 + 0.08 * (vol[i - 1] * shock[i - 1]) ** 2)
+        vol[i] = np.sqrt(1e-6 + 0.90 * vol[i - 1] ** 2 + 0.08 * (vol[i - 1] * shock[i - 1]) ** 2)
 
     ret = regime + vol * shock
     close = 30_000 * np.exp(np.cumsum(ret))
 
-    freq = _freq(tf)
-    now = pd.Timestamp.now(tz=timezone.utc)
-    end = now.floor(freq) if freq in ("h", "4h", "D") else now
-    idx = pd.date_range(end=end, periods=n, freq=freq)
+    end = pd.Timestamp.now(tz=timezone.utc).floor("h")
+    idx = pd.date_range(end=end, periods=n, freq=pd.Timedelta(milliseconds=step_ms))
 
-    high = close * (1 + np.abs(rng.normal(0, 0.0035 * scale, n)))
-    low = close * (1 - np.abs(rng.normal(0, 0.0035 * scale, n)))
+    high = close * (1 + np.abs(rng.normal(0, 0.0035, n)))
+    low = close * (1 - np.abs(rng.normal(0, 0.0035, n)))
     open_ = np.concatenate([[close[0]], close[:-1]])
     volume = np.abs(rng.lognormal(6.0, 0.8, n)) * (1 + 8 * np.abs(ret))
 
@@ -265,7 +248,7 @@ def clean_ohlcv(df: pd.DataFrame, interval: str, verbose: bool = True,
       * buang candle yang masih berjalan (timestamp + interval > sekarang);
         bila tidak, sinyal live diambil dari candle setengah jadi
     """
-    freq, off = _freq(interval), interval_offset(interval)
+    step = pd.Timedelta(milliseconds=_INTERVAL_MS.get(interval, 3_600_000))
     df = df.copy()
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
     df = (df.dropna(subset=OHLCV)
@@ -278,22 +261,17 @@ def clean_ohlcv(df: pd.DataFrame, interval: str, verbose: bool = True,
     df["low"] = df[["open", "low", "close"]].min(axis=1)
 
     now = pd.Timestamp.now(tz="UTC") if now is None else now
-    dropped = 0
-    while len(df) and df["timestamp"].iloc[-1] + off > now:   # candle belum tutup
-        df = df.iloc[:-1]
-        dropped += 1
-    if dropped and verbose:
-        print(f"   candle berjalan dibuang: {dropped}")
+    forming = df["timestamp"] + step > now
+    if forming.any() and verbose:
+        print(f"   candle berjalan dibuang: {int(forming.sum())} "
+              f"(mulai {df.loc[forming, 'timestamp'].iloc[0]})")
+    df = df[~forming]
 
     if len(df) > 1:
         grid = pd.date_range(df["timestamp"].iloc[0], df["timestamp"].iloc[-1],
-                             freq=freq, tz="UTC")
-        aligned = df["timestamp"].isin(grid).all()
+                             freq=step, tz="UTC")
         n_missing = len(grid) - len(df)
-        if not aligned and verbose:
-            print(f"   [warn] timestamp tidak sejajar batas candle {interval}; "
-                  f"celah tidak diisi")
-        if aligned and n_missing > 0:
+        if n_missing > 0:
             df = df.set_index("timestamp").reindex(grid)
             filled = df["close"].isna()
             df["close"] = df["close"].ffill()
@@ -326,8 +304,7 @@ def quality_report(df: pd.DataFrame) -> dict:
 def _cache_usable(cache, cfg: Config, verbose: bool) -> bool:
     """
     Cache hanya dipakai bila (1) berasal dari sumber yang sama, (2) mencakup
-    seluruh periode `history_days` yang diminta, dan (3) masih segar (tidak
-    ketinggalan lebih dari satu candle + 1 hari).
+    seluruh periode `history_days` yang diminta, dan (3) masih segar (< 1 hari).
     Tanpa pengecekan ini, mengganti --source atau --days diam-diam diabaikan.
     """
     if not cache.exists():
@@ -339,11 +316,8 @@ def _cache_usable(cache, cfg: Config, verbose: bool) -> bool:
     except Exception:                                   # noqa: BLE001
         return False
     now = pd.Timestamp.now(tz="UTC")
-    off = interval_offset(cfg.interval)
-    candle = (first + off) - first
-    need_start = now - pd.Timedelta(days=cfg.history_days) + candle + pd.Timedelta(days=2)
-    # segar = candle tutup berikutnya setelah `last` belum lewat lebih dari 1 hari
-    fresh = last + 2 * off + pd.Timedelta(days=1) > now
+    need_start = now - pd.Timedelta(days=cfg.history_days) + pd.Timedelta(days=2)
+    fresh = (now - last) < pd.Timedelta(days=1)
     covers = first <= need_start
     if verbose and not (fresh and covers):
         why = "kedaluwarsa" if not fresh else "tidak mencakup periode yang diminta"
@@ -352,7 +326,10 @@ def _cache_usable(cache, cfg: Config, verbose: bool) -> bool:
 
 
 def collect(cfg: Config, use_cache: bool = True, verbose: bool = True) -> pd.DataFrame:
-    """Kembalikan DataFrame OHLCV siap pakai; otomatis cache ke data/*.csv."""
+    """Kembalikan DataFrame OHLCV 1 jam siap pakai; otomatis cache ke data/*.csv."""
+    if cfg.interval != "1h":
+        raise ValueError(f"timeframe '{cfg.interval}' tidak didukung — pipeline ini "
+                         f"khusus timeframe 1 jam (1h).")
     # cache dikunci per sumber: data Binance, Yahoo, dan Bitstamp tidak tercampur
     cache = DATA_DIR / f"{cfg.symbol}_{cfg.interval}_{cfg.source}.csv"
 
@@ -382,7 +359,7 @@ def collect(cfg: Config, use_cache: bool = True, verbose: bool = True) -> pd.Dat
                 if src == "binance":
                     df = fetch_binance(cfg.symbol, cfg.interval, cfg.history_days)
                 elif src == "yahoo":
-                    df = fetch_yahoo(cfg.yf_symbol, cfg.interval, cfg.history_days)
+                    df = fetch_yahoo(cfg.yf_symbol, cfg.interval, min(cfg.history_days, 729))
                 elif src == "bitstamp":
                     df = fetch_bitstamp_github(cfg.interval, cfg.history_days)
                 else:
@@ -413,10 +390,8 @@ def collect(cfg: Config, use_cache: bool = True, verbose: bool = True) -> pd.Dat
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Unduh data OHLCV BTC")
+    ap = argparse.ArgumentParser(description="Unduh data OHLCV BTC 1 jam")
     ap.add_argument("--symbol", default="BTCUSDT")
-    ap.add_argument("--timeframe", "--interval", dest="interval", default="1h",
-                    help="1h | 4H | 1D | 1W | 1M")
     ap.add_argument("--years", type=float, default=8.0, help="jumlah tahun terakhir")
     ap.add_argument("--days", type=int, default=None, help="menimpa --years")
     ap.add_argument("--source", default="auto",
@@ -424,7 +399,7 @@ if __name__ == "__main__":
     ap.add_argument("--no-cache", action="store_true")
     a = ap.parse_args()
 
-    c = Config.for_timeframe(a.interval, symbol=a.symbol, source=a.source,
-                             history_days=a.days or int(round(a.years * 365.25)))
+    c = Config(symbol=a.symbol, source=a.source,
+               history_days=a.days or int(round(a.years * 365.25)))
     data = collect(c, use_cache=not a.no_cache)
     print(data.tail(3).to_string(index=False))

@@ -34,7 +34,7 @@ import numpy as np
 import pandas as pd
 
 from shared.backtest import decide, position_size
-from shared.config import CLASS_NAMES, Config, interval_offset, json_safe
+from shared.config import CLASS_NAMES, Config, json_safe
 from model_building.features import build_features, transform_live
 from model_building.model_dnn import DNNEnsemble, needs_sequence
 from model_building.walk_forward import FRAME_COLS
@@ -198,7 +198,7 @@ def to_signal(row: pd.Series, cfg: Config, equity: float | None = None) -> dict:
         "qty_btc": round(qty, 6),
         "notional_usdt": round(qty * price, 2),
         "risk_usdt": round(qty * abs(price - sl), 2) if side != "HOLD" else 0.0,
-        "tren_besar": trend,
+        "tren_50_hari": trend,
         "threshold": round(float(row.get("threshold", cfg.prob_threshold)), 3),
     }
 
@@ -206,11 +206,10 @@ def to_signal(row: pd.Series, cfg: Config, equity: float | None = None) -> dict:
 # ======================================================================
 def check_freshness(pred: pd.DataFrame, cfg: Config) -> str | None:
     """Peringatan bila candle terakhir terlalu lama (data basi / sumber statis)."""
-    off = interval_offset(cfg.interval)
+    step = pd.Timedelta(hours=24 / cfg.bars_per_day)
     last = pd.to_datetime(pred["timestamp"].iloc[-1], utc=True)
-    now = pd.Timestamp.now(tz="UTC")
-    age = now - (last + off)                             # sejak candle itu tutup
-    if now > last + 3 * off:                             # >= 2 candle tutup terlewat
+    age = pd.Timestamp.now(tz="UTC") - (last + step)     # sejak candle itu tutup
+    if age > 2 * step:
         return (f"candle terakhir ({last}) sudah tutup {age} yang lalu — data BASI. "
                 f"Sinyal ini bukan sinyal saat ini.")
     return None
@@ -284,7 +283,7 @@ def main() -> None:
                   f"({s['risk_pct']}%)  take profit {s['take_profit']:,.2f}")
             print(f"{'':20}   ukuran posisi {s['qty_btc']} BTC "
                   f"(~{s['notional_usdt']:,.0f} USDT), risiko {s['risk_usdt']:,.2f} USDT"
-                  f"  | tren besar: {s['tren_besar']}")
+                  f"  | tren 50 hari: {s['tren_50_hari']}")
     if a.equity is None:
         print(f"\nUkuran posisi dihitung untuk ekuitas {cfg.initial_capital:,.0f} USDT; "
               f"pakai --equity untuk akun Anda.")

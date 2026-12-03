@@ -8,12 +8,12 @@
                                          Conv1D -> BiGRU -> Dense(softmax 3)
  Tahap 4. Evaluasi Model              -> walk_forward.run_walk_forward()
                                          (Walk-Forward Validation, bukan acak)
- Tahap 5. Deployment & Monitoring     -> artifacts/ + monitoring.build_reference()
+ Tahap 5. Deployment & Monitoring     -> models/<run>/ + drift.build_reference()
 
 Contoh pemakaian
 ----------------
-    # CNN-BiGRU + walk-forward 5 fold, data real Binance 2 tahun
-    python model_building/train_model.py --days 720 --interval 1h
+    # CNN-BiGRU + walk-forward 5 fold, data 1 jam 8 tahun terakhir
+    python model_building/train_model.py
 
     # skema rolling (jendela train tetap) dan 8 fold
     python model_building/train_model.py --wf-scheme rolling --n-folds 8
@@ -268,65 +268,60 @@ def plot_confusion(cm: list, path, title: str) -> None:
 # ======================================================================
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="Latih model CNN-BiGRU untuk prediksi arah harga BTC",
-        epilog="Parameter yang tidak diisi memakai profil timeframe "
-               "(lihat PROFILES di shared/config.py).")
-    ap.add_argument("--timeframe", "--interval", dest="interval", default="1h",
-                    help="1h | 4H | 1D | 1W | 1M (default 1h)")
-    ap.add_argument("--years", type=float, default=8.0,
-                    help="jumlah tahun data terakhir (default 8)")
-    ap.add_argument("--days", type=int, default=None, help="menimpa --years")
+        description="Latih model DNN untuk prediksi arah harga BTC")
     ap.add_argument("--symbol", default="BTCUSDT")
+    ap.add_argument("--years", type=float, default=8.0,
+                    help="jumlah tahun data 1 jam terakhir (default 8)")
+    ap.add_argument("--days", type=int, default=None, help="menimpa --years")
     ap.add_argument("--source", default="auto",
                     choices=["auto", "binance", "yahoo", "bitstamp", "synthetic", "csv"])
     ap.add_argument("--csv-path", default="")
     ap.add_argument("--no-cache", action="store_true")
-    ap.add_argument("--lookback", type=int, default=None,
-                    help="jumlah candle per sampel input (default: profil)")
-    ap.add_argument("--horizon", type=int, default=None,
-                    help="batas waktu triple-barrier dalam candle (default: profil)")
-    ap.add_argument("--label-mode", default=None,
+    ap.add_argument("--lookback", type=int, default=Config.lookback,
+                    help="jumlah candle per sampel input")
+    ap.add_argument("--horizon", type=int, default=Config.horizon,
+                    help="batas vertikal triple-barrier (bar)")
+    ap.add_argument("--label-mode", default=Config.label_mode,
                     choices=["triple_barrier", "fixed_horizon"])
-    ap.add_argument("--threshold", type=float, default=None,
+    ap.add_argument("--threshold", type=float, default=Config.label_threshold,
                     help="ambang return (hanya label fixed_horizon)")
-    ap.add_argument("--ensemble", type=int, default=None,
+    ap.add_argument("--ensemble", type=int, default=Config.ensemble,
                     help="jumlah model per ensemble (seed berbeda)")
-    ap.add_argument("--patience", type=int, default=None)
-    ap.add_argument("--seed", type=int, default=None,
+    ap.add_argument("--patience", type=int, default=Config.patience)
+    ap.add_argument("--seed", type=int, default=Config.random_state,
                     help="seed acak; jalankan beberapa seed untuk mengukur variasi hasil")
-    ap.add_argument("--stop-loss-atr", type=float, default=None)
-    ap.add_argument("--take-profit-atr", type=float, default=None)
-    ap.add_argument("--backend", default=None, choices=["auto", "keras", "sklearn"])
-    ap.add_argument("--arch", default=None, choices=["cnn_bigru", "lstm", "mlp"])
-    ap.add_argument("--validation", default=None, choices=["walkforward", "holdout"],
+    ap.add_argument("--stop-loss-atr", type=float, default=Config.stop_loss_atr)
+    ap.add_argument("--take-profit-atr", type=float, default=Config.take_profit_atr)
+    ap.add_argument("--backend", default="auto", choices=["auto", "keras", "sklearn"])
+    ap.add_argument("--arch", default="cnn_bigru",
+                    choices=["cnn_bigru", "lstm", "mlp"])
+    ap.add_argument("--validation", default="walkforward",
+                    choices=["walkforward", "holdout"],
                     help="walkforward = uji berjalan antiwaktu (disarankan)")
-    ap.add_argument("--n-folds", type=int, default=None)
-    ap.add_argument("--wf-scheme", default=None, choices=["expanding", "rolling"])
-    ap.add_argument("--epochs", type=int, default=None)
-    ap.add_argument("--batch-size", type=int, default=None)
+    ap.add_argument("--n-folds", type=int, default=Config.n_folds)
+    ap.add_argument("--wf-scheme", default="expanding",
+                    choices=["expanding", "rolling"])
+    ap.add_argument("--epochs", type=int, default=Config.epochs)
+    ap.add_argument("--batch-size", type=int, default=Config.batch_size)
     a = ap.parse_args()
 
-    try:
-        cfg = Config.for_timeframe(
-            a.interval, symbol=a.symbol, source=a.source, csv_path=a.csv_path,
-            history_days=a.days or int(round(a.years * 365.25)),
-            lookback=a.lookback, horizon=a.horizon, label_mode=a.label_mode,
-            label_threshold=a.threshold, ensemble=a.ensemble, patience=a.patience,
-            random_state=a.seed, stop_loss_atr=a.stop_loss_atr,
-            take_profit_atr=a.take_profit_atr, backend=a.backend, arch=a.arch,
-            validation=a.validation, n_folds=a.n_folds, wf_scheme=a.wf_scheme,
-            epochs=a.epochs, batch_size=a.batch_size)
-    except ValueError as exc:
-        raise SystemExit(str(exc))
-    if a.horizon is not None:
-        cfg.max_hold_bars = a.horizon          # batas lama posisi = horizon label
+    cfg = Config(symbol=a.symbol,
+                 history_days=a.days or int(round(a.years * 365.25)),
+                 source=a.source, csv_path=a.csv_path, lookback=a.lookback,
+                 horizon=a.horizon, label_mode=a.label_mode,
+                 label_threshold=a.threshold, ensemble=a.ensemble,
+                 patience=a.patience, random_state=a.seed,
+                 stop_loss_atr=a.stop_loss_atr,
+                 take_profit_atr=a.take_profit_atr, max_hold_bars=a.horizon,
+                 backend=a.backend, arch=a.arch, validation=a.validation,
+                 n_folds=a.n_folds, wf_scheme=a.wf_scheme,
+                 epochs=a.epochs, batch_size=a.batch_size)
 
     print("=" * 72)
-    print(" PIPELINE PELATIHAN MODEL DEEP LEARNING — BTC")
+    print(" PIPELINE PELATIHAN MODEL DEEP LEARNING — BTC 1 JAM")
     print("=" * 72)
-    print(f"   timeframe: {cfg.interval} ({cfg.timeframe_label}) | data "
-          f"{cfg.history_days / 365.25:.1f} tahun terakhir | input {cfg.lookback} candle "
-          f"| label {cfg.horizon} candle ke depan")
+    print(f"   data {cfg.history_days / 365.25:.1f} tahun terakhir | input "
+          f"{cfg.lookback} candle | label {cfg.horizon} candle ke depan")
 
 
     # ---------------- TAHAP 1 ----------------
@@ -352,11 +347,6 @@ def main() -> None:
               f"±{cfg.label_threshold*100:.2f}%")
     dist = df_feat["label"].value_counts(normalize=True).reindex([0, 1, 2], fill_value=0)
     print(f"   distribusi: SELL {dist[0]:.1%} | HOLD {dist[1]:.1%} | BUY {dist[2]:.1%}")
-
-    if len(df_feat) < 3000:
-        print(f"   [PERINGATAN] hanya {len(df_feat)} candle {cfg.interval} setelah warm-up. "
-              f"Deep learning butuh ribuan sampel;\n                hasil dengan data "
-              f"sekecil ini sangat tidak stabil dan tidak signifikan secara statistik.")
 
     oos, fold_info, fold_summary = None, [], {}
 

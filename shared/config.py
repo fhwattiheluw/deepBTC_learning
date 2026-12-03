@@ -23,118 +23,12 @@ for _d in (DATA_DIR, ARTIFACT_DIR, REPORT_DIR, LOG_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 
-# ======================================================================
-# TIMEFRAME
-# ======================================================================
-# freq     : alias kalender pandas (candle 1W mulai Senin 00:00 UTC seperti
-#            Binance; candle 1M mulai tanggal 1 00:00 UTC)
-# binance  : nama interval di API Binance
-# yahoo    : nama interval di Yahoo Finance (None = tidak tersedia)
-TIMEFRAMES = {
-    "1h": {"freq": "h", "binance": "1h", "yahoo": "1h", "bars_per_year": 24 * 365,
-           "label": "1 jam"},
-    "4h": {"freq": "4h", "binance": "4h", "yahoo": None, "bars_per_year": 6 * 365,
-           "label": "4 jam"},
-    "1d": {"freq": "D", "binance": "1d", "yahoo": "1d", "bars_per_year": 365,
-           "label": "1 hari"},
-    "1w": {"freq": "W-MON", "binance": "1w", "yahoo": "1wk", "bars_per_year": 365 / 7,
-           "label": "1 minggu"},
-    "1M": {"freq": "MS", "binance": "1M", "yahoo": "1mo", "bars_per_year": 12,
-           "label": "1 bulan"},
-}
-
-_ALIASES = {"1h": "1h", "1H": "1h", "60m": "1h",
-            "4h": "4h", "4H": "4h",
-            "1d": "1d", "1D": "1d", "D": "1d",
-            "1w": "1w", "1W": "1w", "W": "1w", "1wk": "1w",
-            "1M": "1M", "1mo": "1M", "1MO": "1M", "1Mo": "1M", "M": "1M"}
-
-
-def normalize_interval(interval: str) -> str:
-    """'4H' -> '4h', '1D' -> '1d', '1W' -> '1w', '1M'/'1mo' -> '1M' (bulan).
-    '1m' (huruf kecil) adalah 1 MENIT dan tidak didukung."""
-    key = str(interval).strip()
-    if key in _ALIASES:
-        return _ALIASES[key]
-    raise ValueError(f"timeframe '{interval}' tidak didukung. Pilih: 1h, 4H, 1D, 1W, 1M"
-                     + (" ('1m' = 1 menit; untuk 1 bulan tulis 1M)" if key == "1m" else ""))
-
-
-def interval_offset(interval: str):
-    """DateOffset satu candle (kalender-aware: 1M = satu bulan kalender)."""
-    from pandas.tseries.frequencies import to_offset
-    return to_offset(TIMEFRAMES[normalize_interval(interval)]["freq"])
-
-
-# Jendela fitur dalam JUMLAH CANDLE. Indikator klasik (RSI 14, SMA 50, ...)
-# memang dihitung per candle di timeframe apa pun; yang berbeda per timeframe
-# adalah jendela panjang (konteks tren besar, rezim volatilitas) dan musiman.
-# Profil 1h WAJIB tetap identik dengan versi sebelumnya agar model 1h yang
-# sudah tersimpan menghasilkan fitur yang sama persis.
-WINDOWS_1H = {
-    "returns": [1, 3, 6, 12, 24, 72], "rvol_base": 24, "sma": [21, 50, 100],
-    "htf_fast": 480, "htf_slow": 1200, "htf_slope": 24, "htf_rsi": 336, "htf_range": 480,
-    "rvol": [12, 24, 72], "atr_regime": 720, "vol_ma": 24, "vol_trend": 6, "obv": 24,
-    "donchian": 24, "dist": 72, "seasonal": ["hour", "dow"], "warmup": 720,
-}
-
-# Horizon label: dengan TP 3xATR dan SL 2xATR, peluang barrier tersentuh
-# ditentukan oleh JUMLAH CANDLE (ATR diukur per candle), bukan lamanya waktu.
-# Di data BTC 8 tahun, ~24 candle memberi label seimbang di 1h/4H/1D
-# (HOLD 40-48%); horizon 10 candle di 1D menghasilkan HOLD 70% sehingga model
-# hampir tidak pernah memberi sinyal.
-PROFILES = {
-    # 1h: 2 hari input, label 1 hari; tren besar = EMA 20/50 hari
-    "1h": {"lookback": 48, "horizon": 24, "cooldown_bars": 6, "n_folds": 5,
-           "min_val_trades": 12, "windows": WINDOWS_1H},
-    # 4h: 7 hari input, label 4 hari; tren besar = EMA 20/50 hari
-    "4h": {"lookback": 42, "horizon": 24, "cooldown_bars": 2, "n_folds": 5,
-           "min_val_trades": 12,
-           "windows": {"returns": [1, 3, 6, 12, 30, 90], "rvol_base": 30,
-                       "sma": [21, 50, 100], "htf_fast": 120, "htf_slow": 300,
-                       "htf_slope": 6, "htf_rsi": 84, "htf_range": 120,
-                       "rvol": [6, 30, 90], "atr_regime": 180, "vol_ma": 30,
-                       "vol_trend": 6, "obv": 30, "donchian": 30, "dist": 90,
-                       "seasonal": ["hour", "dow"], "warmup": 300}},
-    # 1D: 30 hari input, label 24 hari; tren besar = EMA 50/200 hari (klasik)
-    "1d": {"lookback": 30, "horizon": 24, "cooldown_bars": 1, "n_folds": 4,
-           "min_val_trades": 5, "conv_filters": (32, 64), "gru_units": (32, 16),
-           "dense_units": (32,), "batch_size": 64,
-           "windows": {"returns": [1, 3, 5, 10, 20, 60], "rvol_base": 20,
-                       "sma": [20, 50, 100], "htf_fast": 50, "htf_slow": 200,
-                       "htf_slope": 5, "htf_rsi": 70, "htf_range": 100,
-                       "rvol": [5, 20, 60], "atr_regime": 120, "vol_ma": 20,
-                       "vol_trend": 5, "obv": 20, "donchian": 20, "dist": 60,
-                       "seasonal": ["dow", "moy"], "warmup": 200}},
-    # 1W: 16 minggu input, label 16 minggu; tren besar = EMA 26/52 minggu
-    "1w": {"lookback": 16, "horizon": 16, "cooldown_bars": 0, "n_folds": 2,
-           "min_val_trades": 2, "conv_filters": (16, 32), "gru_units": (16, 8),
-           "dense_units": (16,), "batch_size": 32,
-           "windows": {"returns": [1, 2, 4, 8, 13, 26], "rvol_base": 8,
-                       "sma": [10, 20, 40], "htf_fast": 26, "htf_slow": 52,
-                       "htf_slope": 4, "htf_rsi": 26, "htf_range": 52,
-                       "rvol": [4, 8, 26], "atr_regime": 52, "vol_ma": 8,
-                       "vol_trend": 4, "obv": 8, "donchian": 8, "dist": 26,
-                       "seasonal": ["moy"], "warmup": 52}},
-    # 1M: 6 bulan input, label 6 bulan; tren besar = EMA 12/24 bulan
-    "1M": {"lookback": 6, "horizon": 6, "cooldown_bars": 0, "n_folds": 2,
-           "min_val_trades": 2, "conv_filters": (16, 32), "gru_units": (16, 8),
-           "dense_units": (16,), "batch_size": 16,
-           "windows": {"returns": [1, 2, 3, 6, 12], "rvol_base": 6,
-                       "sma": [3, 6, 12], "htf_fast": 12, "htf_slow": 24,
-                       "htf_slope": 1, "htf_rsi": 12, "htf_range": 24,
-                       "rvol": [3, 6, 12], "atr_regime": 24, "vol_ma": 6,
-                       "vol_trend": 3, "obv": 6, "donchian": 6, "dist": 12,
-                       "seasonal": ["moy"], "warmup": 24}},
-}
-
-
 @dataclass
 class Config:
     # ---------------- 1. Data Collection ----------------
     symbol: str = "BTCUSDT"          # simbol Binance
     yf_symbol: str = "BTC-USD"       # simbol fallback Yahoo Finance
-    interval: str = "1h"             # 1h | 4h | 1d | 1w | 1M (alias 4H, 1D, 1W)
+    interval: str = "1h"             # pipeline ini khusus timeframe 1 jam
     history_days: int = 2922         # 8 tahun terakhir
     source: str = "auto"             # auto | binance | yahoo | bitstamp | synthetic | csv
     csv_path: str = ""               # dipakai bila source="csv"
@@ -142,9 +36,8 @@ class Config:
     # ---------------- 2. Feature Engineering & Label ----------------
     lookback: int = 48               # jumlah candle per sampel (2 hari pada 1h)
     atr_period: int = 14
-    # jendela fitur dalam jumlah candle (lihat PROFILES); default = profil 1h
-    windows: dict = field(default_factory=lambda: {k: (list(v) if isinstance(v, list) else v)
-                                                   for k, v in WINDOWS_1H.items()})
+    htf_fast_days: int = 20          # konteks timeframe tinggi: tren 20 hari
+    htf_slow_days: int = 50          # konteks timeframe tinggi: tren 50 hari
     # Label TRIPLE-BARRIER: untuk setiap candle t, bayangkan entry di OPEN t+1
     # (persis seperti simulator). LONG = harga menyentuh TP (take_profit_atr x ATR)
     # sebelum SL (stop_loss_atr x ATR) dalam `horizon` bar; SHORT = kebalikannya;
@@ -213,7 +106,7 @@ class Config:
     breakeven_r: float = 0.0         # pindah SL ke harga entry setelah untung nR (0=off)
     trail_atr: float = 0.0           # trailing stop n x ATR setelah breakeven (0=off)
     cooldown_bars: int = 6           # jeda n bar setelah kena stop loss
-    trend_filter: bool = True        # long hanya di atas EMA tren besar, short di bawah
+    trend_filter: bool = True        # long hanya di atas EMA 50 hari, short di bawah
 
     # ---------------- monitoring ----------------
     drift_psi_warn: float = 0.10
@@ -222,32 +115,13 @@ class Config:
     feature_cols: list = field(default_factory=list)  # diisi saat training
 
     # ------------------------------------------------------------------
-    @classmethod
-    def for_timeframe(cls, interval: str = "1h", **overrides) -> "Config":
-        """
-        Config dengan parameter yang sesuai timeframe. Argumen bernilai None
-        diabaikan, sehingga CLI cukup meneruskan semua opsinya.
-        """
-        tf = normalize_interval(interval)
-        params = {k: v for k, v in PROFILES[tf].items()}
-        params["windows"] = {k: (list(v) if isinstance(v, list) else v)
-                             for k, v in params["windows"].items()}
-        params["max_hold_bars"] = params["horizon"]
-        params.update({k: v for k, v in overrides.items() if v is not None})
-        params["interval"] = tf
-        return cls(**params)
-
     @property
-    def timeframe_label(self) -> str:
-        return TIMEFRAMES.get(self.interval, {}).get("label", self.interval)
+    def bars_per_day(self) -> float:
+        return 24.0                  # candle 1 jam
 
     @property
     def bars_per_year(self) -> float:
-        return float(TIMEFRAMES[normalize_interval(self.interval)]["bars_per_year"])
-
-    @property
-    def bars_per_day(self) -> float:
-        return self.bars_per_year / 365
+        return self.bars_per_day * 365
 
     def save(self, path: Path | str) -> None:
         data = asdict(self)

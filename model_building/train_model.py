@@ -11,13 +11,13 @@
 Contoh pemakaian
 ----------------
     # training penuh dengan data real Binance 2 tahun, interval 1 jam
-    python train_model.py --days 720 --interval 1h
+    python model_building/train_model.py --days 720 --interval 1h
 
     # uji cepat tanpa internet (data sintetis — hanya untuk cek pipeline)
-    python train_model.py --source synthetic --days 400 --epochs 40
+    python model_building/train_model.py --source synthetic --days 400 --epochs 40
 
     # paksa backend tertentu / arsitektur LSTM
-    python train_model.py --backend keras --arch lstm
+    python model_building/train_model.py --backend keras --arch lstm
 
 Keluaran
 --------
@@ -28,6 +28,13 @@ Keluaran
 """
 
 from __future__ import annotations
+
+import sys as _sys
+from pathlib import Path as _Path
+
+_ROOT = _Path(__file__).resolve().parent.parent
+if str(_ROOT) not in _sys.path:
+    _sys.path.insert(0, str(_ROOT))
 
 import argparse
 import json
@@ -41,13 +48,13 @@ from sklearn.metrics import (accuracy_score, balanced_accuracy_score,
                              classification_report, confusion_matrix,
                              f1_score, roc_auc_score)
 
-import viz
-from config import (ARTIFACT_DIR, REPORT_DIR, CLASS_NAMES, Config,
-                    CLASS_LONG, CLASS_SHORT)
-from data_collection import collect
-from features import build_features, prepare_dataset
-from model_dnn import DNNModel, resolve_backend
-from monitoring import build_reference
+from shared import viz
+from shared.config import (ARTIFACT_DIR, REPORT_DIR, CLASS_NAMES, Config,
+                           CLASS_LONG, CLASS_SHORT)
+from shared.drift import build_reference
+from model_building.data_collection import collect
+from model_building.features import build_features, prepare_dataset
+from model_building.model_dnn import DNNModel, resolve_backend
 
 LABELS = [0, 1, 2]
 TARGET_NAMES = [CLASS_NAMES[i] for i in LABELS]
@@ -267,7 +274,7 @@ def main() -> None:
     print(f"   model & scaler  -> {ARTIFACT_DIR}")
     print(f"   grafik & laporan-> {REPORT_DIR}")
     print("\nSelesai. Lanjut ke simulasi trading:")
-    print("   python simulate_trading.py --period test")
+    print("   python develop/simulate_trading.py --period test")
     print("=" * 72)
 
 

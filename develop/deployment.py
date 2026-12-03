@@ -6,12 +6,19 @@ pasar terbaru menjadi satu sinyal trading siap pakai, lengkap dengan level
 stop loss / take profit berbasis ATR.
 
 Pemakaian:
-    python deployment.py                 # sinyal untuk bar terakhir
-    python deployment.py --last 5        # 5 sinyal terakhir
-    python deployment.py --json          # keluaran JSON (untuk bot/API)
+    python develop/deployment.py                 # sinyal untuk bar terakhir
+    python develop/deployment.py --last 5        # 5 sinyal terakhir
+    python develop/deployment.py --json          # keluaran JSON (untuk bot/API)
 """
 
 from __future__ import annotations
+
+import sys as _sys
+from pathlib import Path as _Path
+
+_ROOT = _Path(__file__).resolve().parent.parent
+if str(_ROOT) not in _sys.path:
+    _sys.path.insert(0, str(_ROOT))
 
 import argparse
 import json
@@ -21,10 +28,10 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from config import ARTIFACT_DIR, CLASS_NAMES, CLASS_LONG, CLASS_SHORT, Config
-from features import build_features, transform_live
-from model_dnn import DNNModel
-from monitoring import log_prediction
+from shared.config import ARTIFACT_DIR, CLASS_NAMES, CLASS_LONG, CLASS_SHORT, Config
+from model_building.features import build_features, transform_live
+from model_building.model_dnn import DNNModel
+from develop.monitoring import log_prediction
 
 
 # ======================================================================
@@ -34,7 +41,7 @@ def load_bundle(artifact_dir: Path | str = ARTIFACT_DIR) -> dict:
     cfg_path = artifact_dir / "config.json"
     if not cfg_path.exists():
         raise FileNotFoundError(
-            f"{cfg_path} tidak ditemukan. Jalankan 'python train_model.py' lebih dulu.")
+            f"{cfg_path} tidak ditemukan. Jalankan 'python model_building/train_model.py' lebih dulu.")
     cfg = Config.load(cfg_path)
     model = DNNModel.load(artifact_dir, cfg)
     scaler = joblib.load(artifact_dir / "scaler.joblib")
@@ -116,7 +123,7 @@ def main() -> None:
     ap.add_argument("--no-cache", action="store_true", help="paksa unduh data baru")
     a = ap.parse_args()
 
-    from data_collection import collect
+    from model_building.data_collection import collect
 
     bundle = load_bundle()
     cfg: Config = bundle["cfg"]

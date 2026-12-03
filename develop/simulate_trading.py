@@ -26,15 +26,22 @@ Asumsi eksekusi (dibuat realistis, bukan optimistis)
 
 Pemakaian
 ---------
-    python simulate_trading.py                      # periode test, default
-    python simulate_trading.py --period all
-    python simulate_trading.py --start 2025-01-01 --end 2025-06-30
-    python simulate_trading.py --capital 5000 --stop-loss-atr 1.5 --threshold 0.5
-    python simulate_trading.py --no-short           # hanya posisi BUY
+    python develop/simulate_trading.py                      # periode test, default
+    python develop/simulate_trading.py --period all
+    python develop/simulate_trading.py --start 2025-01-01 --end 2025-06-30
+    python develop/simulate_trading.py --capital 5000 --stop-loss-atr 1.5 --threshold 0.5
+    python develop/simulate_trading.py --no-short           # hanya posisi BUY
 ===============================================================================
 """
 
 from __future__ import annotations
+
+import sys as _sys
+from pathlib import Path as _Path
+
+_ROOT = _Path(__file__).resolve().parent.parent
+if str(_ROOT) not in _sys.path:
+    _sys.path.insert(0, str(_ROOT))
 
 import argparse
 import json
@@ -43,10 +50,10 @@ from dataclasses import dataclass, asdict, field
 import numpy as np
 import pandas as pd
 
-import viz
-from config import ARTIFACT_DIR, REPORT_DIR, Config
-from data_collection import collect
-from deployment import load_bundle, predict_frame
+from shared import viz
+from shared.config import ARTIFACT_DIR, REPORT_DIR, Config
+from model_building.data_collection import collect
+from develop.deployment import load_bundle, predict_frame
 
 EXIT_REASONS = ["STOP_LOSS", "TAKE_PROFIT", "SIGNAL_FLIP", "MAX_BARS", "END_OF_DATA"]
 

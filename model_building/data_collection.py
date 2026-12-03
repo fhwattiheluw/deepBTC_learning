@@ -10,10 +10,17 @@ Urutan sumber pada mode "auto":
     3. Synthetic generator             (hanya untuk uji pipeline, BUKAN data real)
 
 Jalankan mandiri:
-    python data_collection.py --days 720 --interval 1h
+    python model_building/data_collection.py --days 720 --interval 1h
 """
 
 from __future__ import annotations
+
+import sys as _sys
+from pathlib import Path as _Path
+
+_ROOT = _Path(__file__).resolve().parent.parent
+if str(_ROOT) not in _sys.path:
+    _sys.path.insert(0, str(_ROOT))
 
 import argparse
 import time
@@ -23,7 +30,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from config import Config, DATA_DIR
+from shared.config import Config, DATA_DIR
 
 BINANCE_URL = "https://api.binance.com/api/v3/klines"
 BINANCE_URL_ALT = "https://data-api.binance.vision/api/v3/klines"

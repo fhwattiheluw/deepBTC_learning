@@ -8,18 +8,47 @@ win rate, profit factor, max drawdown, dan perbandingan terhadap Buy & Hold.
 
 ---
 
-## Struktur pipeline
+## Struktur folder
 
-| Tahap | Berkas | Isi |
+Proyek dipisah menjadi dua folder kerja + satu folder modul bersama:
+
+```
+deepBTC_learning/
+├── model_building/        # TAHAP 1-4 : membuat model
+│   ├── data_collection.py     1. Pengumpulan data OHLCV (Binance / Yahoo)
+│   ├── features.py            2. Pra-pemrosesan & feature engineering
+│   ├── model_dnn.py           3. Arsitektur Deep Neural Network
+│   └── train_model.py         4. Orkestrator training + evaluasi model
+│
+├── develop/               # TAHAP 5 + SIMULASI : memakai model
+│   ├── deployment.py          Muat model, hasilkan sinyal + level SL/TP
+│   ├── monitoring.py          Data drift (PSI) & performance decay
+│   └── simulate_trading.py    Simulasi/backtest trading lengkap
+│
+├── shared/                # dipakai kedua folder di atas
+│   ├── config.py              Konfigurasi terpusat (semua parameter)
+│   ├── drift.py               Perhitungan PSI & baseline distribusi
+│   └── viz.py                 Gaya grafik laporan
+│
+├── artifacts/             # keluaran training: model, scaler, config, metrics
+├── data/                  # cache data pasar (CSV)
+├── reports/               # grafik & laporan evaluasi + simulasi
+└── logs/                  # log prediksi & riwayat drift
+```
+
+Alur kerjanya: `model_building/` **menghasilkan** isi `artifacts/`,
+lalu `develop/` **mengonsumsi** `artifacts/` tersebut. Keduanya memakai
+`shared/config.py` yang sama sehingga parameter training dan simulasi
+tidak pernah berbeda.
+
+| Tahap | Lokasi | Isi |
 |---|---|---|
-| 1. Pengumpulan Data | `data_collection.py` | Unduh OHLCV dari Binance (fallback Yahoo Finance), pembersihan, deteksi gap, cache CSV |
-| 2. Pra-pemrosesan & Feature Engineering | `features.py` | 31 fitur teknikal (RSI, MACD, Bollinger %B, ATR, Donchian, volatilitas, volume, musiman), label 3 kelas, scaling, windowing, split kronologis + purge |
-| 3. Deep Neural Network | `model_dnn.py` | DNN fully-connected (BatchNorm + Dropout + L2, softmax 3 kelas); opsi LSTM; backend Keras dengan fallback scikit-learn MLP |
-| 4. Evaluasi Model | `train_model.py` | Accuracy, balanced accuracy, F1 macro, ROC-AUC, confusion matrix, **edge sinyal** (nilai ekonomi prediksi) |
-| 5. Deployment & Monitoring | `deployment.py`, `monitoring.py` | Simpan/muat artifact, hasilkan sinyal + level SL/TP, pantau data drift (PSI) & performance decay |
-| **Simulasi trading** | `simulate_trading.py` | Backtest bar-per-bar dengan fee, slippage, stop loss, take profit, laporan PnL lengkap |
-
-Pendukung: `config.py` (konfigurasi terpusat), `viz.py` (gaya grafik).
+| 1. Pengumpulan Data | `model_building/data_collection.py` | Unduh OHLCV dari Binance (fallback Yahoo Finance), pembersihan, deteksi gap, cache CSV |
+| 2. Pra-pemrosesan & Feature Engineering | `model_building/features.py` | 31 fitur teknikal (RSI, MACD, Bollinger %B, ATR, Donchian, volatilitas, volume, musiman), label 3 kelas, scaling, windowing, split kronologis + purge |
+| 3. Deep Neural Network | `model_building/model_dnn.py` | DNN fully-connected (BatchNorm + Dropout + L2, softmax 3 kelas); opsi LSTM; backend Keras dengan fallback scikit-learn MLP |
+| 4. Evaluasi Model | `model_building/train_model.py` | Accuracy, balanced accuracy, F1 macro, ROC-AUC, confusion matrix, **edge sinyal** (nilai ekonomi prediksi) |
+| 5. Deployment & Monitoring | `develop/deployment.py`, `develop/monitoring.py` | Simpan/muat artifact, hasilkan sinyal + level SL/TP, pantau data drift (PSI) & performance decay |
+| **Simulasi trading** | `develop/simulate_trading.py` | Backtest bar-per-bar dengan fee, slippage, stop loss, take profit, laporan PnL lengkap |
 
 ---
 
@@ -46,13 +75,13 @@ tetap berjalan.
 
 ```bash
 # data real Binance, 2 tahun, timeframe 1 jam
-python train_model.py --days 720 --interval 1h
+python model_building/train_model.py --days 720 --interval 1h
 
 # timeframe 4 jam, horizon prediksi 4 bar
-python train_model.py --interval 4h --days 900 --horizon 4 --threshold 0.01
+python model_building/train_model.py --interval 4h --days 900 --horizon 4 --threshold 0.01
 
 # uji pipeline tanpa internet (data sintetis — bukan data real)
-python train_model.py --source synthetic --days 400 --epochs 40
+python model_building/train_model.py --source synthetic --days 400 --epochs 40
 ```
 
 Keluaran → `artifacts/` (model, scaler, config, metrics, reference_stats) dan
@@ -61,12 +90,12 @@ Keluaran → `artifacts/` (model, scaler, config, metrics, reference_stats) dan
 ### 2) Simulasi trading
 
 ```bash
-python simulate_trading.py                       # periode test (out-of-sample)
-python simulate_trading.py --period all          # seluruh histori
-python simulate_trading.py --start 2025-01-01 --end 2025-12-31
-python simulate_trading.py --capital 5000 --threshold 0.55 --stop-loss-atr 1.5
-python simulate_trading.py --no-short            # hanya posisi BUY
-python simulate_trading.py --verbose             # cetak setiap transaksi
+python develop/simulate_trading.py                       # periode test (out-of-sample)
+python develop/simulate_trading.py --period all          # seluruh histori
+python develop/simulate_trading.py --start 2025-01-01 --end 2025-12-31
+python develop/simulate_trading.py --capital 5000 --threshold 0.55 --stop-loss-atr 1.5
+python develop/simulate_trading.py --no-short            # hanya posisi BUY
+python develop/simulate_trading.py --verbose             # cetak setiap transaksi
 ```
 
 Keluaran → `reports/trades.csv`, `equity_curve.png`, `exit_reasons.png`,
@@ -75,10 +104,10 @@ Keluaran → `reports/trades.csv`, `equity_curve.png`, `exit_reasons.png`,
 ### 3) Sinyal terkini & monitoring
 
 ```bash
-python deployment.py --last 5        # sinyal + stop loss / take profit terkini
-python deployment.py --json --log    # format JSON, dicatat ke logs/predictions.csv
-python monitoring.py --check         # data drift (PSI) vs distribusi training
-python monitoring.py --performance   # akurasi bergulir dari log prediksi
+python develop/deployment.py --last 5        # sinyal + stop loss / take profit terkini
+python develop/deployment.py --json --log    # format JSON, dicatat ke logs/predictions.csv
+python develop/monitoring.py --check         # data drift (PSI) vs distribusi training
+python develop/monitoring.py --performance   # akurasi bergulir dari log prediksi
 ```
 
 ---

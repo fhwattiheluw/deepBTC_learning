@@ -21,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
-from config import Config
+from shared.config import Config
 
 N_CLASSES = 3
 

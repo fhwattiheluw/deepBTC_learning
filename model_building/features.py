@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
-from config import Config, CLASS_SHORT, CLASS_FLAT, CLASS_LONG
+from shared.config import Config, CLASS_SHORT, CLASS_FLAT, CLASS_LONG
 
 
 # ======================================================================

@@ -1,0 +1,152 @@
+"""
+TAHAP 5b — DEPLOYMENT (SERVING)
+===============================
+Memuat artifact hasil training (model + scaler + config) dan mengubah data
+pasar terbaru menjadi satu sinyal trading siap pakai, lengkap dengan level
+stop loss / take profit berbasis ATR.
+
+Pemakaian:
+    python deployment.py                 # sinyal untuk bar terakhir
+    python deployment.py --last 5        # 5 sinyal terakhir
+    python deployment.py --json          # keluaran JSON (untuk bot/API)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from config import ARTIFACT_DIR, CLASS_NAMES, CLASS_LONG, CLASS_SHORT, Config
+from features import build_features, transform_live
+from model_dnn import DNNModel
+from monitoring import log_prediction
+
+
+# ======================================================================
+def load_bundle(artifact_dir: Path | str = ARTIFACT_DIR) -> dict:
+    """Muat model, scaler, dan konfigurasi hasil training."""
+    artifact_dir = Path(artifact_dir)
+    cfg_path = artifact_dir / "config.json"
+    if not cfg_path.exists():
+        raise FileNotFoundError(
+            f"{cfg_path} tidak ditemukan. Jalankan 'python train_model.py' lebih dulu.")
+    cfg = Config.load(cfg_path)
+    model = DNNModel.load(artifact_dir, cfg)
+    scaler = joblib.load(artifact_dir / "scaler.joblib")
+    meta = {}
+    mp = artifact_dir / "metrics.json"
+    if mp.exists():
+        meta = json.loads(mp.read_text(encoding="utf-8"))
+    return {"cfg": cfg, "model": model, "scaler": scaler, "metrics": meta}
+
+
+def predict_frame(bundle: dict, df_raw: pd.DataFrame) -> pd.DataFrame:
+    """
+    Hasilkan probabilitas tiap kelas untuk seluruh bar yang bisa diprediksi.
+    Kembalikan DataFrame: timestamp, OHLC, atr, p_short, p_flat, p_long, signal.
+    """
+    cfg: Config = bundle["cfg"]
+    df_feat, feature_cols = build_features(df_raw, cfg)
+
+    missing = [c for c in cfg.feature_cols if c not in df_feat.columns]
+    if missing:
+        raise RuntimeError(f"fitur hilang dibanding saat training: {missing}")
+    cols = cfg.feature_cols or feature_cols
+
+    flatten = bundle["model"].arch != "lstm"
+    X, idx = transform_live(df_feat, cols, bundle["scaler"], cfg, flatten=flatten)
+    proba = bundle["model"].predict_proba(X)
+
+    out = df_feat.iloc[idx][["timestamp", "open", "high", "low", "close",
+                             "volume", "atr", "label", "fwd_return"]].copy()
+    out = out.reset_index(drop=True)
+    out["p_short"] = proba[:, 0]
+    out["p_flat"] = proba[:, 1]
+    out["p_long"] = proba[:, 2]
+    out["pred_label"] = proba.argmax(axis=1)
+    out["confidence"] = proba.max(axis=1)
+    return out
+
+
+def to_signal(row: pd.Series, cfg: Config) -> dict:
+    """Ubah satu baris prediksi menjadi instruksi trading + level risiko."""
+    price = float(row["close"])
+    atr = float(row["atr"])
+    p_long, p_short = float(row["p_long"]), float(row["p_short"])
+
+    if p_long >= cfg.prob_threshold and p_long >= p_short:
+        side, conf = "BUY", p_long
+        sl = price - cfg.stop_loss_atr * atr
+        tp = price + cfg.take_profit_atr * atr
+    elif cfg.allow_short and p_short >= cfg.prob_threshold:
+        side, conf = "SELL", p_short
+        sl = price + cfg.stop_loss_atr * atr
+        tp = price - cfg.take_profit_atr * atr
+    else:
+        side, conf = "HOLD", float(row["p_flat"])
+        sl = tp = float("nan")
+
+    return {
+        "timestamp": str(row["timestamp"]),
+        "price": round(price, 2),
+        "signal": side,
+        "confidence": round(conf, 4),
+        "p_short": round(p_short, 4),
+        "p_flat": round(float(row["p_flat"]), 4),
+        "p_long": round(p_long, 4),
+        "pred_class": CLASS_NAMES[int(row["pred_label"])],
+        "atr": round(atr, 2),
+        "stop_loss": None if np.isnan(sl) else round(sl, 2),
+        "take_profit": None if np.isnan(tp) else round(tp, 2),
+        "risk_pct": None if np.isnan(sl) else round(abs(price - sl) / price * 100, 2),
+    }
+
+
+# ======================================================================
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Hasilkan sinyal trading dari model")
+    ap.add_argument("--last", type=int, default=1, help="jumlah bar terakhir")
+    ap.add_argument("--json", action="store_true", help="keluaran JSON")
+    ap.add_argument("--log", action="store_true", help="catat ke logs/predictions.csv")
+    ap.add_argument("--no-cache", action="store_true", help="paksa unduh data baru")
+    a = ap.parse_args()
+
+    from data_collection import collect
+
+    bundle = load_bundle()
+    cfg: Config = bundle["cfg"]
+    df_raw = collect(cfg, use_cache=not a.no_cache, verbose=not a.json)
+    pred = predict_frame(bundle, df_raw)
+
+    signals = [to_signal(pred.iloc[i], cfg) for i in range(-a.last, 0)]
+
+    if a.log:
+        for s in signals:
+            log_prediction({**s, "pred_label": int(
+                CLASS_LONG if s["signal"] == "BUY"
+                else CLASS_SHORT if s["signal"] == "SELL" else 1),
+                "actual_label": None})
+
+    if a.json:
+        print(json.dumps(signals, indent=2))
+        return
+
+    print("\n=== SINYAL TRADING (model DNN) ===")
+    for s in signals:
+        mark = {"BUY": "▲", "SELL": "▼", "HOLD": "·"}[s["signal"]]
+        print(f"{s['timestamp']}  {mark} {s['signal']:<4} "
+              f"harga {s['price']:>12,.2f}  conf {s['confidence']:.3f}  "
+              f"(S {s['p_short']:.2f} / F {s['p_flat']:.2f} / L {s['p_long']:.2f})")
+        if s["stop_loss"] is not None:
+            print(f"{'':20}   stop loss {s['stop_loss']:,.2f} "
+                  f"({s['risk_pct']}%)  take profit {s['take_profit']:,.2f}")
+    print("\nCatatan: sinyal ini keluaran model statistik, bukan nasihat keuangan.")
+
+
+if __name__ == "__main__":
+    main()

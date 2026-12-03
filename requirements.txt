@@ -1,0 +1,12 @@
+# Inti pipeline (wajib)
+numpy>=1.26
+pandas>=2.1
+scikit-learn>=1.3
+matplotlib>=3.8
+requests>=2.31
+joblib>=1.3
+
+# Deep learning (opsional tetapi disarankan).
+# Tanpa TensorFlow, pipeline otomatis memakai backend sklearn MLP (tetap DNN).
+# Pilih versi yang cocok dengan Python Anda (TF mendukung Python 3.9-3.12).
+tensorflow>=2.15,<2.21 ; python_version < "3.13"

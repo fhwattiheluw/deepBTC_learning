@@ -1,0 +1,267 @@
+"""
+TAHAP 1 — PENGUMPULAN DATA (DATA COLLECTION)
+============================================
+Mengambil data OHLCV BTC real dari sumber publik, menyimpannya sebagai cache
+CSV, dan mengembalikan DataFrame yang sudah bersih & terurut waktu.
+
+Urutan sumber pada mode "auto":
+    1. Binance REST  /api/v3/klines   (paling akurat untuk BTCUSDT, tanpa API key)
+    2. Yahoo Finance /v8/finance/chart (fallback bila Binance diblokir/geo-block)
+    3. Synthetic generator             (hanya untuk uji pipeline, BUKAN data real)
+
+Jalankan mandiri:
+    python data_collection.py --days 720 --interval 1h
+"""
+
+from __future__ import annotations
+
+import argparse
+import time
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+import requests
+
+from config import Config, DATA_DIR
+
+BINANCE_URL = "https://api.binance.com/api/v3/klines"
+BINANCE_URL_ALT = "https://data-api.binance.vision/api/v3/klines"
+YAHOO_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+
+OHLCV = ["open", "high", "low", "close", "volume"]
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; btc-dl-pipeline/1.0)"}
+
+_INTERVAL_MS = {
+    "1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000,
+    "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000, "1d": 86_400_000,
+}
+
+
+# ======================================================================
+# Sumber 1: Binance
+# ======================================================================
+def fetch_binance(symbol: str, interval: str, days: int,
+                  timeout: int = 20) -> pd.DataFrame:
+    """Ambil klines Binance secara paginasi (limit 1000 bar per request)."""
+    step = _INTERVAL_MS.get(interval)
+    if step is None:
+        raise ValueError(f"interval tidak didukung: {interval}")
+
+    end_ms = int(time.time() * 1000)
+    start_ms = end_ms - days * 86_400_000
+    rows: list[list] = []
+    cursor = start_ms
+    last_error: Exception | None = None
+
+    for base_url in (BINANCE_URL, BINANCE_URL_ALT):
+        rows, cursor = [], start_ms
+        try:
+            while cursor < end_ms:
+                resp = requests.get(
+                    base_url,
+                    params={"symbol": symbol, "interval": interval,
+                            "startTime": cursor, "limit": 1000},
+                    headers=HEADERS, timeout=timeout,
+                )
+                resp.raise_for_status()
+                batch = resp.json()
+                if not batch:
+                    break
+                rows.extend(batch)
+                cursor = int(batch[-1][0]) + step
+                if len(batch) < 1000:
+                    break
+                time.sleep(0.25)  # hormati rate limit
+            if rows:
+                break
+        except Exception as exc:                       # noqa: BLE001
+            last_error = exc
+            continue
+
+    if not rows:
+        raise RuntimeError(f"Binance gagal: {last_error}")
+
+    df = pd.DataFrame(rows, columns=[
+        "open_time", "open", "high", "low", "close", "volume", "close_time",
+        "quote_volume", "trades", "taker_base", "taker_quote", "ignore"])
+    df["timestamp"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
+    df = df[["timestamp", *OHLCV]].astype({c: "float64" for c in OHLCV})
+    return df
+
+
+# ======================================================================
+# Sumber 2: Yahoo Finance
+# ======================================================================
+def fetch_yahoo(symbol: str, interval: str, days: int,
+                timeout: int = 20) -> pd.DataFrame:
+    """Fallback Yahoo Finance. Catatan: interval 1h dibatasi ~730 hari."""
+    end = int(time.time())
+    start = end - days * 86_400
+    resp = requests.get(
+        YAHOO_URL.format(symbol=symbol),
+        params={"period1": start, "period2": end, "interval": interval,
+                "includePrePost": "false"},
+        headers=HEADERS, timeout=timeout,
+    )
+    resp.raise_for_status()
+    payload = resp.json()["chart"]["result"][0]
+    quote = payload["indicators"]["quote"][0]
+    df = pd.DataFrame({
+        "timestamp": pd.to_datetime(payload["timestamp"], unit="s", utc=True),
+        "open": quote["open"], "high": quote["high"],
+        "low": quote["low"], "close": quote["close"],
+        "volume": quote["volume"],
+    })
+    return df.dropna(subset=["close"])
+
+
+# ======================================================================
+# Sumber 3: Synthetic (untuk uji pipeline tanpa internet)
+# ======================================================================
+def fetch_synthetic(interval: str, days: int, seed: int = 7) -> pd.DataFrame:
+    """
+    Generator harga sintetis (GBM + rezim tren + volatility clustering).
+    HANYA untuk menguji bahwa pipeline berjalan. Hasil backtest di atas data
+    sintetis tidak punya arti ekonomi apa pun.
+    """
+    rng = np.random.default_rng(seed)
+    step_ms = _INTERVAL_MS.get(interval, 3_600_000)
+    n = int(days * 86_400_000 / step_ms)
+
+    # rezim tren bergantian
+    regime = np.repeat(rng.normal(0, 0.00035, size=max(n // 160, 1)), 160)[:n]
+    if len(regime) < n:
+        regime = np.pad(regime, (0, n - len(regime)))
+
+    # volatilitas GARCH-like
+    vol = np.empty(n)
+    vol[0] = 0.006
+    shock = rng.standard_normal(n)
+    for i in range(1, n):
+        vol[i] = np.sqrt(1e-6 + 0.90 * vol[i - 1] ** 2 + 0.08 * (vol[i - 1] * shock[i - 1]) ** 2)
+
+    ret = regime + vol * shock
+    close = 30_000 * np.exp(np.cumsum(ret))
+
+    end = pd.Timestamp.now(tz=timezone.utc).floor("h")
+    idx = pd.date_range(end=end, periods=n, freq=pd.Timedelta(milliseconds=step_ms))
+
+    high = close * (1 + np.abs(rng.normal(0, 0.0035, n)))
+    low = close * (1 - np.abs(rng.normal(0, 0.0035, n)))
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    volume = np.abs(rng.lognormal(6.0, 0.8, n)) * (1 + 8 * np.abs(ret))
+
+    return pd.DataFrame({"timestamp": idx, "open": open_, "high": np.maximum(high, close),
+                         "low": np.minimum(low, close), "close": close, "volume": volume})
+
+
+# ======================================================================
+# Pembersihan & validasi kualitas data
+# ======================================================================
+def clean_ohlcv(df: pd.DataFrame, interval: str) -> pd.DataFrame:
+    df = df.copy()
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df = (df.dropna(subset=OHLCV)
+            .drop_duplicates(subset="timestamp")
+            .sort_values("timestamp")
+            .reset_index(drop=True))
+
+    # buang bar tidak valid
+    df = df[(df[OHLCV] > 0).all(axis=1)]
+    df = df[(df["high"] >= df["low"])]
+
+    # laporan gap waktu
+    expected = pd.Timedelta(milliseconds=_INTERVAL_MS.get(interval, 3_600_000))
+    gaps = df["timestamp"].diff().gt(expected * 1.5).sum()
+    if gaps:
+        print(f"   [warn] {gaps} gap waktu terdeteksi (bar hilang di bursa)")
+
+    return df.reset_index(drop=True)
+
+
+def quality_report(df: pd.DataFrame) -> dict:
+    rep = {
+        "rows": int(len(df)),
+        "start": str(df["timestamp"].iloc[0]),
+        "end": str(df["timestamp"].iloc[-1]),
+        "missing_values": int(df.isna().sum().sum()),
+        "price_min": float(df["close"].min()),
+        "price_max": float(df["close"].max()),
+        "price_last": float(df["close"].iloc[-1]),
+    }
+    return rep
+
+
+# ======================================================================
+# API utama
+# ======================================================================
+def collect(cfg: Config, use_cache: bool = True, verbose: bool = True) -> pd.DataFrame:
+    """Kembalikan DataFrame OHLCV siap pakai; otomatis cache ke data/*.csv."""
+    cache = DATA_DIR / f"{cfg.symbol}_{cfg.interval}.csv"
+
+    if cfg.source == "csv":
+        if not cfg.csv_path:
+            raise ValueError("source='csv' membutuhkan cfg.csv_path")
+        df = pd.read_csv(cfg.csv_path)
+        df.columns = [c.lower() for c in df.columns]
+        used = f"csv:{cfg.csv_path}"
+    elif use_cache and cache.exists():
+        df = pd.read_csv(cache)
+        used = f"cache:{cache.name}"
+        if verbose:
+            print(f"[1/5] Data Collection — memakai cache {cache.name}")
+    else:
+        order = {"auto": ["binance", "yahoo", "synthetic"],
+                 "binance": ["binance"], "yahoo": ["yahoo"],
+                 "synthetic": ["synthetic"]}[cfg.source]
+        df, used = None, "none"
+        for src in order:
+            try:
+                if verbose:
+                    print(f"[1/5] Data Collection — mencoba sumber: {src} ...")
+                if src == "binance":
+                    df = fetch_binance(cfg.symbol, cfg.interval, cfg.history_days)
+                elif src == "yahoo":
+                    df = fetch_yahoo(cfg.yf_symbol, cfg.interval, min(cfg.history_days, 729))
+                else:
+                    df = fetch_synthetic(cfg.interval, cfg.history_days)
+                used = src
+                break
+            except Exception as exc:                   # noqa: BLE001
+                print(f"   [gagal] {src}: {type(exc).__name__}: {exc}")
+        if df is None:
+            raise RuntimeError("Semua sumber data gagal.")
+
+    df = clean_ohlcv(df, cfg.interval)
+    if used not in ("synthetic",) and not used.startswith("cache"):
+        df.to_csv(cache, index=False)
+
+    if verbose:
+        rep = quality_report(df)
+        print(f"   sumber   : {used}")
+        print(f"   jumlah   : {rep['rows']} bar  ({cfg.interval})")
+        print(f"   periode  : {rep['start']}  ->  {rep['end']}")
+        print(f"   harga    : min {rep['price_min']:,.0f} | max {rep['price_max']:,.0f} "
+              f"| terakhir {rep['price_last']:,.0f}")
+        if used == "synthetic":
+            print("   [PENTING] data SINTETIS — gunakan hanya untuk uji pipeline.")
+
+    df.attrs["source"] = used
+    return df
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Unduh data OHLCV BTC")
+    ap.add_argument("--symbol", default="BTCUSDT")
+    ap.add_argument("--interval", default="1h")
+    ap.add_argument("--days", type=int, default=720)
+    ap.add_argument("--source", default="auto",
+                    choices=["auto", "binance", "yahoo", "synthetic"])
+    ap.add_argument("--no-cache", action="store_true")
+    a = ap.parse_args()
+
+    c = Config(symbol=a.symbol, interval=a.interval,
+               history_days=a.days, source=a.source)
+    data = collect(c, use_cache=not a.no_cache)
+    print(data.tail(3).to_string(index=False))

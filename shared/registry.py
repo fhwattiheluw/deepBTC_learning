@@ -114,7 +114,8 @@ def list_runs() -> list[dict]:
             "data": f"{m.get('data_start', '?')[:10]} -> {m.get('data_end', '?')[:10]}",
             "folds": len(m.get("folds", [])),
             "fold_profit": s.get("fold_profit"),
-            "threshold_live": m.get("final", {}).get("threshold_live"),
+            "threshold_live": (round(m["final"]["threshold_live"], 3)
+                               if m.get("final", {}).get("threshold_live") is not None else None),
             "size_mb": m.get("size_mb"),
         })
     return out
@@ -126,7 +127,7 @@ if __name__ == "__main__":
         print("Belum ada model di models/. Latih dulu: python model_building/train_model.py")
     for r in runs:
         mark = "*" if r["latest"] else " "
-        print(f"{mark} {r['run']:<46} data {r['data']}  fold {r['folds']} "
+        print(f"{mark} {r['run']:<44} data {r['data']}  fold {r['folds']} "
               f"(untung {r['fold_profit']})  threshold {r['threshold_live']}  "
               f"{r['size_mb']} MB")
     if runs:

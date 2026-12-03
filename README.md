@@ -37,7 +37,7 @@ masuk pasar, dan berapa besar risikonya. Rinciannya:
 
 | Komponen | Apa yang dilakukan | Kenapa penting |
 |---|---|---|
-| **Label triple-barrier** | Label = apakah TP (3×ATR) tersentuh sebelum SL (2×ATR) dalam 24 jam, dengan entry di open candle berikutnya | Model belajar persis hal yang menentukan untung-rugi agen, bukan sekadar "naik/turun 0,4% dalam 6 jam" |
+| **Label triple-barrier** | Label = apakah TP (3×ATR) tersentuh sebelum SL (2×ATR) dalam `horizon` candle (24 jam pada 1h), dengan entry di open candle berikutnya | Model belajar persis hal yang menentukan untung-rugi agen, bukan sekadar "naik/turun 0,4% dalam 6 jam" |
 | **Anatomi candle** | Body, upper/lower wick, range, close-location, gap — dinormalisasi ATR | Bahan baku Conv1D untuk membaca pola candlestick; pola di harga 20k dan 100k jadi sebanding |
 | **Konteks timeframe tinggi** | Jarak ke EMA 20/50 hari, kemiringannya, RSI harian, posisi dalam range 20 hari | Setup di 1 jam bermakna beda saat tren harian naik vs turun |
 | **Rezim volatilitas** | ADX, persentil ATR 30 hari, return ternormalisasi volatilitas | Model tahu sedang di pasar tenang atau liar |
@@ -46,7 +46,7 @@ masuk pasar, dan berapa besar risikonya. Rinciannya:
 | **Sizing berbasis risiko** | Ukuran posisi dihitung agar SL = 1% ekuitas | Volatilitas tinggi → posisi kecil; satu loss tidak pernah menghancurkan akun |
 | **SL/TP tetap = definisi label** | Eksekusi memakai SL 2×ATR dan TP 3×ATR yang sama dengan label; breakeven/trailing tersedia tetapi nonaktif | Model memprediksi persis hal yang dialami agen. Breakeven di 1R dengan TP di 1,5R memotong banyak posisi yang seharusnya kena TP |
 | **Cooldown** | Jeda 6 candle setelah stop loss | Mencegah "revenge trading" di pasar sideways |
-| **Filter tren** | BUY hanya di atas EMA 50 hari, SELL hanya di bawah | "Trade with the trend" |
+| **Filter tren** | BUY hanya di atas EMA tren besar (50 hari di 1h/4H, 200 hari di 1D), SELL hanya di bawah | "Trade with the trend" |
 | **Satu aturan keputusan** | Simulator, kalibrasi, dan sinyal live memakai fungsi `decide()` yang sama | Yang di-backtest = yang dijalankan di live |
 
 ## Struktur folder
@@ -121,8 +121,15 @@ tetap berjalan.
 ### 1) Latih model (tahap 1–5)
 
 ```bash
-# CNN-BiGRU + walk-forward 5 fold, data real Binance 2 tahun, timeframe 1 jam
-python model_building/train_model.py --days 720 --interval 1h
+# default: timeframe 1 jam, 8 tahun data terakhir, CNN-BiGRU + walk-forward
+python model_building/train_model.py
+
+# ganti timeframe: 1h | 4H | 1D | 1W | 1M  (parameter lain otomatis dari profil)
+python model_building/train_model.py --timeframe 4H
+python model_building/train_model.py --timeframe 1D --years 8
+
+# ubah jumlah tahun data
+python model_building/train_model.py --timeframe 1D --years 12
 
 # skema rolling (panjang blok train tetap) dengan 8 fold
 python model_building/train_model.py --wf-scheme rolling --n-folds 8
@@ -132,7 +139,7 @@ python model_building/train_model.py --arch lstm
 python model_building/train_model.py --arch mlp --validation holdout
 
 # bila API bursa diblokir: data BTC/USD asli Bitstamp yang di-hosting di GitHub
-python model_building/train_model.py --source bitstamp --days 2162
+python model_building/train_model.py --timeframe 4H --source bitstamp
 
 # uji pipeline tanpa internet (data sintetis — bukan data real)
 python model_building/train_model.py --source synthetic --days 400 --epochs 2 --ensemble 1
@@ -212,6 +219,65 @@ Repo ini menyertakan satu model yang sudah dilatih di data BTC/USD asli
 (lihat `models/LATEST`), jadi simulasi bisa langsung dijalankan tanpa training.
 Model hasil training Anda sendiri tidak ikut ter-commit (diabaikan `.gitignore`).
 
+### Timeframe
+
+```bash
+python model_building/train_model.py --timeframe 4H          # 1h | 4H | 1D | 1W | 1M
+python model_building/train_model.py --timeframe 1D --years 8
+python model_building/data_collection.py --timeframe 1W --years 8   # data saja
+```
+
+Setiap timeframe punya profil parameter sendiri (`PROFILES` di `shared/config.py`).
+Semua parameter bisa ditimpa lewat CLI (`--lookback`, `--horizon`, `--n-folds`, ...).
+Model yang tersimpan membawa timeframe-nya, jadi simulasi dan sinyal live otomatis
+memakai timeframe yang sama.
+
+| Timeframe | Input | Label (horizon) | Filter tren besar | Jaringan | Candle dalam 8 tahun |
+|---|---|---|---|---|---|
+| 1h | 48 candle (2 hari) | 24 candle (1 hari) | EMA 50 hari | penuh | 70.112 |
+| 4H | 42 candle (7 hari) | 24 candle (4 hari) | EMA 50 hari | penuh | 17.528 |
+| 1D | 30 candle (30 hari) | 24 candle (24 hari) | EMA 200 hari | lebih kecil | 2.920 |
+| 1W | 16 candle (4 bulan) | 16 candle (4 bulan) | EMA 52 minggu | kecil | 416 |
+| 1M | 6 candle (6 bulan) | 6 candle (6 bulan) | EMA 24 bulan | kecil | 95 |
+
+Catatan desain:
+
+* **Batas candle sama dengan Binance**: 4H mulai 00/04/08… UTC, 1D mulai 00:00 UTC,
+  1W mulai Senin 00:00 UTC, 1M mulai tanggal 1. Candle pertama/terakhir yang
+  terpotong dibuang.
+* **Horizon dipilih per jumlah candle, bukan per lama waktu.** ATR diukur per
+  candle, jadi peluang TP 3×ATR tersentuh ditentukan oleh jumlah candle. Di data
+  BTC 8 tahun, sekitar 24 candle memberi label seimbang (HOLD 40–48%); horizon
+  10 candle di 1D menghasilkan HOLD 70% dan model hampir tidak pernah memberi sinyal.
+* Fitur dihitung per candle seperti indikator klasik (RSI 14, SMA 50, …); yang
+  disesuaikan hanya jendela panjang (tren besar, rezim volatilitas) dan musiman
+  (jam untuk 1h/4H, hari dan bulan untuk 1D, bulan untuk 1W/1M).
+
+**Hasil uji di data BTC/USD asli** (walk-forward, model dimuat dari disk, satu run per timeframe):
+
+| Timeframe | Periode out-of-sample | ROI | Sharpe | Max DD | Posisi | Buy & Hold |
+|---|---|---|---|---|---|---|
+| 1h (model di repo, data 6 tahun) | Mar 2025 – Des 2026 | +12,61% | 1,11 | −6,76% | 78 | −28,98% |
+| 4H | Nov 2024 – Nov 2026 | −11,08% | −0,74 | −13,54% | 77 | −11,17% |
+| 1D | Agu 2024 – Nov 2026 | +2,91% | 0,49 | −4,60% | 14 | +28,31% |
+| 1W | Agu 2024 – Agu 2026 | tidak trading | – | – | 0 | – |
+| 1M | – | ditolak: data tidak cukup | – | – | – | – |
+
+Cara membacanya:
+
+* **1h** adalah satu-satunya timeframe dengan hasil positif yang konsisten di
+  beberapa run, walaupun variasinya besar (lihat bagian hasil di bawah).
+* **4H** rugi kira-kira sebesar buy & hold, tetapi dengan drawdown jauh lebih
+  kecil; hanya 1 dari 5 fold untung, sisi SELL paling merugi.
+* **1D** hanya menghasilkan 14 transaksi dalam 2 tahun lebih — terlalu sedikit
+  untuk menyimpulkan apa pun.
+* **1W dan 1M tidak cocok untuk deep learning dengan 8 tahun data.** 1W hanya
+  memberi ~180–220 candle per blok training, dan kalibrasi tidak menemukan edge
+  sehingga agen memilih tidak trading. 1M hanya 95 candle; walk-forward butuh
+  minimal ±127, jadi pipeline berhenti dengan penjelasan. Dengan `--years 14`
+  (data Bitstamp sejak 2012) 1M bisa berjalan secara teknis, tetapi ~70 sampel
+  training tidak berarti secara statistik.
+
 ### 3) Sinyal terkini & monitoring
 
 ```bash
@@ -226,7 +292,7 @@ python develop/monitoring.py --performance            # hit rate sinyal live vs 
 * Bila model dilatih dari CSV atau data sintetis, sinyal live otomatis
   mengambil data pasar terbaru (`--source` untuk memilih sumbernya).
 * `--performance` mengisi hasil sebenarnya (label triple-barrier) untuk setiap
-  sinyal yang dicatat setelah 24 jamnya lewat, lalu membandingkan hit rate
+  sinyal yang dicatat setelah horizon-nya lewat, lalu membandingkan hit rate
   dengan win rate impas (SL ÷ (SL + TP) = 40%). Jalankan `deployment.py --log`
   setiap jam (cron / Task Scheduler) agar lognya terisi.
 
@@ -287,10 +353,12 @@ dimasukkan kembali semuanya tertangkap.
 
 | Parameter | Default | Keterangan |
 |---|---|---|
+| `--timeframe` | `1h` | `1h`, `4H`, `1D`, `1W`, `1M` — memilih profil parameter |
+| `--years` | 8 | Jumlah tahun data terakhir (`--days` untuk angka hari persis) |
 | `--arch` | `cnn_bigru` | Arsitektur: `cnn_bigru`, `lstm`, atau `mlp` |
-| `--lookback` | 48 | Jumlah candle per sampel input (2 hari pada 1h) |
+| `--lookback` | profil | Jumlah candle per sampel input (lihat tabel timeframe) |
 | `--label-mode` | `triple_barrier` | `triple_barrier` atau `fixed_horizon` (cara lama) |
-| `--horizon` | 24 | Batas waktu triple-barrier = batas lama posisi |
+| `--horizon` | profil | Batas waktu triple-barrier = batas lama posisi |
 | `--stop-loss-atr` / `--take-profit-atr` | 2.0 / 3.0 | Barrier label **dan** SL/TP eksekusi (R:R 1,5) |
 | `--ensemble` | 3 | Jumlah model per ensemble |
 | `--validation` | `walkforward` | `walkforward` (disarankan) atau `holdout` |
@@ -311,7 +379,7 @@ dimasukkan kembali semuanya tertangkap.
 | `--breakeven-r` | 0 (off) | Pindah SL ke entry setelah +nR |
 | `--trail-atr` | 0 (off) | Trailing stop n×ATR setelah breakeven |
 | `--cooldown` | 6 | Jeda candle setelah kena stop loss |
-| `--no-trend-filter` | – | Matikan filter tren EMA 50 hari |
+| `--no-trend-filter` | – | Matikan filter tren besar (EMA lambat profil timeframe) |
 | `--no-short` | – | Hanya posisi BUY |
 
 Mengubah parameter simulasi lalu memilih yang hasil backtest-nya paling bagus
@@ -355,7 +423,7 @@ prediksi ke-15.339 candle cocok dengan prediksi saat training (selisih maks
   dan metode yang praktis sama, tetapi ROI-nya +3,8%, +19,5%, dan +12,6%. Satu angka backtest tidak bisa dipercaya
   sendirian. Sebelum mempercayai model, jalankan beberapa seed dan lihat
   sebarannya:
-  `for s in 1 2 3 4 5; do python model_building/train_model.py --source bitstamp --days 2162 --n-folds 4 --seed $s && python develop/simulate_trading.py | grep "ROI  "; done`
+  `for s in 1 2 3 4 5; do python model_building/train_model.py --source bitstamp --years 6 --n-folds 4 --seed $s && python develop/simulate_trading.py | grep "ROI  "; done`
 * Yang **konsisten** di ketiga run: hasil positif, drawdown kecil (−6,6% s.d.
   −7,7%) saat BTC jatuh −55,8% dari puncaknya, agen hanya di pasar 4–8% waktu,
   dan jauh lebih baik daripada versi lama.

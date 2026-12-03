@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 
 from shared.backtest import Backtester, compute_stats, decide
-from shared.config import Config, dump_json, json_safe
+from shared.config import Config, dump_json, interval_offset, json_safe
 from shared.drift import _bin_props, psi
 from model_building.data_collection import _cache_usable, clean_ohlcv, fetch_synthetic
 from model_building.features import (average_true_range, build_features,
@@ -319,3 +319,70 @@ def test_registry_resolves_explicit_run_and_legacy_layout(tmp_path):
     assert final_dir(legacy) == legacy                 # format lama: model di root
     with pytest.raises(FileNotFoundError):
         resolve(tmp_path / "tidak_ada")
+
+
+# ============================================================== timeframe
+@pytest.mark.parametrize("alias,expect", [("1h", "1h"), ("4H", "4h"), ("1D", "1d"),
+                                          ("1W", "1w"), ("1M", "1M"), ("1mo", "1M")])
+def test_timeframe_aliases(alias, expect):
+    cfg = Config.for_timeframe(alias)
+    assert cfg.interval == expect
+    assert cfg.max_hold_bars == cfg.horizon           # batas posisi = horizon label
+
+
+def test_one_minute_is_rejected_not_confused_with_month():
+    with pytest.raises(ValueError, match="1M"):
+        Config.for_timeframe("1m")
+
+
+def test_cli_override_beats_profile_and_none_is_ignored():
+    from shared.config import PROFILES
+    cfg = Config.for_timeframe("1D", lookback=12, horizon=None)
+    assert cfg.lookback == 12 and cfg.horizon == PROFILES["1d"]["horizon"]
+
+
+@pytest.mark.parametrize("tf,check", [
+    ("4h", lambda ts: set(ts.dt.hour) <= {0, 4, 8, 12, 16, 20}),
+    ("1d", lambda ts: (ts.dt.hour == 0).all()),
+    ("1w", lambda ts: (ts.dt.dayofweek == 0).all()),
+    ("1M", lambda ts: (ts.dt.day == 1).all()),
+])
+def test_minute_resample_matches_exchange_candle_boundaries(tf, check):
+    from model_building.data_collection import resample_minutes
+    idx = pd.date_range("2025-01-01 05:37", "2025-05-20 13:11", freq="min", tz="UTC")
+    m = pd.DataFrame({"timestamp": idx.astype("int64") // 10**9, "open": 1.0, "high": 2.0,
+                      "low": 0.5, "close": 1.5, "volume": 1.0}, index=idx)
+    out = resample_minutes(m, tf)
+    ts = out["timestamp"]
+    assert check(ts)
+    # candle pertama & terakhir yang terpotong (data mulai/akhir di tengah candle) dibuang
+    assert ts.iloc[0] >= idx[0] and ts.iloc[-1] + interval_offset(tf) <= idx[-1] + pd.Timedelta("1min")
+
+
+def test_clean_ohlcv_monthly_drops_forming_month_and_fills_gap():
+    ts = pd.date_range("2025-01-01", "2025-12-01", freq="MS", tz="UTC")
+    df = pd.DataFrame({"timestamp": ts, "open": 1.0, "high": 1.1, "low": 0.9,
+                       "close": 1.0, "volume": 1.0}).drop(index=4)
+    out = clean_ohlcv(df, "1M", verbose=False, now=pd.Timestamp("2025-12-15", tz="UTC"))
+    assert out["timestamp"].iloc[-1] == pd.Timestamp("2025-11-01", tz="UTC")
+    assert len(out) == 11 and (out["timestamp"].dt.day == 1).all()
+
+
+@pytest.mark.parametrize("tf,days", [("4h", 500), ("1d", 2500), ("1w", 4000), ("1M", 9000)])
+def test_features_have_no_lookahead_on_every_timeframe(tf, days):
+    cfg = Config.for_timeframe(tf)
+    df = clean_ohlcv(fetch_synthetic(tf, days), tf, verbose=False)
+    cut = df.iloc[:-cfg.lookback].reset_index(drop=True)
+    f_full, cols = build_features(df, cfg, keep_unlabeled=True)
+    f_cut, _ = build_features(cut, cfg, keep_unlabeled=True)
+    assert len(f_cut) > 0 and f_cut["timestamp"].iloc[-1] == cut["timestamp"].iloc[-1]
+    common = f_cut["timestamp"]
+    a = f_full.set_index("timestamp").loc[common, cols].to_numpy()
+    b = f_cut.set_index("timestamp").loc[common, cols].to_numpy()
+    np.testing.assert_allclose(a, b, rtol=0, atol=1e-9, equal_nan=True)
+
+
+def test_monthly_8_years_is_rejected_with_clear_message():
+    cfg = Config.for_timeframe("1M")
+    with pytest.raises(ValueError, match="--years"):
+        make_folds(96 - cfg.windows["warmup"], cfg)

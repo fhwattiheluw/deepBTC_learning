@@ -76,7 +76,7 @@ import pandas as pd
 
 from shared import viz
 from shared.backtest import Backtester, EXIT_REASONS, compute_stats
-from shared.config import REPORT_DIR, Config, dump_json
+from shared.config import REPORT_DIR, Config, dump_json, interval_offset
 from model_building.data_collection import collect
 from develop.deployment import (load_bundle, predict_folds, predict_frame,
                                 verify_against_training)
@@ -89,7 +89,7 @@ def print_report(s: dict, cfg: Config) -> None:
     sub = "-" * 72
     print(f"\n{line}\n HASIL SIMULASI TRADING BTC — MODEL CNN-BiGRU\n{line}")
     print(f" Periode   : {s['periode_mulai']}  ->  {s['periode_akhir']}")
-    print(f" Jumlah bar: {s['jumlah_bar']} ({cfg.interval})")
+    print(f" Timeframe : {cfg.interval} ({cfg.timeframe_label}) | {s['jumlah_bar']} candle")
     sizing = (f"risiko {cfg.risk_pct*100:.1f}% ekuitas/posisi" if cfg.sizing == "risk"
               else f"notional {cfg.risk_per_trade*100:.0f}% ekuitas/posisi")
     print(f" Risiko    : {sizing} | SL {cfg.stop_loss_atr}xATR | TP {cfg.take_profit_atr}xATR"
@@ -309,7 +309,7 @@ def main() -> None:
     print(f"   model    : {run_dir.name}")
     scheme = manifest.get("validation_scheme",
                           bundle["metrics"].get("validation_scheme", "holdout"))
-    step = pd.Timedelta(hours=24 / cfg.bars_per_day)
+    off = interval_offset(cfg.interval)
 
     if a.mode == "replay":
         src = run_dir / "wf_predictions.csv"
@@ -343,7 +343,7 @@ def main() -> None:
         pred = predict_frame(bundle, df_raw)
         pred["timestamp"] = pd.to_datetime(pred["timestamp"], utc=True)
         if scheme == "walkforward":
-            oos_start = pd.Timestamp(manifest.get("data_end", pred["timestamp"].iloc[0])) + step
+            oos_start = pd.Timestamp(manifest.get("data_end", pred["timestamp"].iloc[0])) + off
         else:
             hs = manifest.get("holdout_test_start") or bundle["metrics"].get("test_start_timestamp")
             oos_start = pd.Timestamp(hs) if hs else pred["timestamp"].iloc[0]

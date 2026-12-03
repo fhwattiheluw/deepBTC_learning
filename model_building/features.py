@@ -152,14 +152,14 @@ def build_features(df: pd.DataFrame, cfg: Config,
     """
     d = df.copy().reset_index(drop=True)
     o, close, high, low, vol = d["open"], d["close"], d["high"], d["low"], d["volume"]
-    bpd = int(cfg.bars_per_day)
+    w = cfg.windows                       # jendela fitur per timeframe (jumlah candle)
 
     feats: dict[str, pd.Series] = {}
     atr = average_true_range(d, cfg.atr_period)
     safe_atr = atr.replace(0, np.nan)
     logc = np.log(close)
     r1 = logc.diff()
-    rvol24 = r1.rolling(24).std()
+    rvol_base = r1.rolling(w["rvol_base"]).std()
 
     # --- 1. ANATOMI CANDLE (bahan utama Conv1D untuk membaca pola candlestick)
     #        dinormalisasi ATR sehingga pola di harga 20k dan 100k sebanding
@@ -174,26 +174,26 @@ def build_features(df: pd.DataFrame, cfg: Config,
     feats["c_gap"] = ((o - close.shift(1)) / safe_atr).clip(-3, 3)
 
     # --- 2. momentum, dinormalisasi volatilitas (stasioner lintas rezim)
-    for n in (1, 3, 6, 12, 24, 72):
+    for n in w["returns"]:
         feats[f"ret_{n}"] = logc.diff(n)
-        feats[f"zret_{n}"] = (logc.diff(n) / (rvol24 * np.sqrt(n))).clip(-6, 6)
+        feats[f"zret_{n}"] = (logc.diff(n) / (rvol_base * np.sqrt(n))).clip(-6, 6)
 
-    # --- 3. posisi harga relatif terhadap moving average (jangka pendek)
-    for n in (21, 50, 100):
+    # --- 3. posisi harga relatif terhadap moving average
+    for n in w["sma"]:
         feats[f"close_sma_{n}"] = close / close.rolling(n).mean() - 1
     feats["ema_cross"] = (close.ewm(span=12, adjust=False).mean()
                           / close.ewm(span=26, adjust=False).mean() - 1)
 
-    # --- 4. KONTEKS TIMEFRAME TINGGI (tren harian) — hanya data masa lalu
-    ema_fast = close.ewm(span=cfg.htf_fast_days * bpd, adjust=False).mean()
-    ema_slow = close.ewm(span=cfg.htf_slow_days * bpd, adjust=False).mean()
+    # --- 4. KONTEKS TREN BESAR (timeframe lebih tinggi) — hanya data masa lalu
+    ema_fast = close.ewm(span=w["htf_fast"], adjust=False).mean()
+    ema_slow = close.ewm(span=w["htf_slow"], adjust=False).mean()
     feats["htf_dist_fast"] = close / ema_fast - 1
     feats["htf_dist_slow"] = close / ema_slow - 1
-    feats["htf_fast_slope"] = ema_fast.pct_change(bpd) * 100
-    feats["htf_slow_slope"] = ema_slow.pct_change(bpd) * 100
-    feats["htf_rsi"] = rsi(close, 14 * bpd) / 100.0           # ~RSI harian
-    d_hi = high.rolling(20 * bpd).max()
-    d_lo = low.rolling(20 * bpd).min()
+    feats["htf_fast_slope"] = ema_fast.pct_change(w["htf_slope"]) * 100
+    feats["htf_slow_slope"] = ema_slow.pct_change(w["htf_slope"]) * 100
+    feats["htf_rsi"] = rsi(close, w["htf_rsi"]) / 100.0
+    d_hi = high.rolling(w["htf_range"]).max()
+    d_lo = low.rolling(w["htf_range"]).min()
     feats["htf_range_pos"] = (close - d_lo) / (d_hi - d_lo).replace(0, np.nan)
 
     # --- 5. oscillator
@@ -207,35 +207,40 @@ def build_features(df: pd.DataFrame, cfg: Config,
 
     # --- 6. volatilitas & rezim
     feats["atr_pct"] = atr / close
-    for n in (12, 24, 72):
+    for n in w["rvol"]:
         feats[f"rvol_{n}"] = r1.rolling(n).std()
-    feats["vol_ratio"] = r1.rolling(12).std() / r1.rolling(72).std().replace(0, np.nan)
-    # persentil ATR dalam 30 hari terakhir: 0 = paling tenang, 1 = paling liar
-    feats["atr_regime"] = (atr / close).rolling(30 * bpd).rank(pct=True)
+    feats["vol_ratio"] = (r1.rolling(w["rvol"][0]).std()
+                          / r1.rolling(w["rvol"][-1]).std().replace(0, np.nan))
+    # persentil ATR dalam jendela rezim: 0 = paling tenang, 1 = paling liar
+    feats["atr_regime"] = (atr / close).rolling(w["atr_regime"]).rank(pct=True)
 
     # --- 7. volume
-    v_ma = vol.rolling(24).mean()
-    v_sd = vol.rolling(24).std().replace(0, np.nan)
+    v_ma = vol.rolling(w["vol_ma"]).mean()
+    v_sd = vol.rolling(w["vol_ma"]).std().replace(0, np.nan)
     feats["vol_z"] = ((vol - v_ma) / v_sd).clip(-5, 5)
-    feats["vol_trend"] = vol.rolling(6).mean() / v_ma.replace(0, np.nan) - 1
+    feats["vol_trend"] = vol.rolling(w["vol_trend"]).mean() / v_ma.replace(0, np.nan) - 1
     signed = np.sign(r1).fillna(0) * vol
-    feats["obv_slope"] = (signed.rolling(24).sum()
-                          / v_ma.replace(0, np.nan).rolling(24).sum())
+    feats["obv_slope"] = (signed.rolling(w["obv"]).sum()
+                          / v_ma.replace(0, np.nan).rolling(w["obv"]).sum())
 
     # --- 8. struktur pasar (Donchian / jarak ke high-low)
-    hh = high.rolling(24).max()
-    ll = low.rolling(24).min()
+    hh = high.rolling(w["donchian"]).max()
+    ll = low.rolling(w["donchian"]).min()
     feats["donchian_pos"] = (close - ll) / (hh - ll).replace(0, np.nan)
-    feats["dist_high_72"] = close / high.rolling(72).max() - 1
-    feats["dist_low_72"] = close / low.rolling(72).min() - 1
+    feats[f"dist_high_{w['dist']}"] = close / high.rolling(w["dist"]).max() - 1
+    feats[f"dist_low_{w['dist']}"] = close / low.rolling(w["dist"]).min() - 1
 
-    # --- 9. musiman (sesi Asia / Eropa / AS, akhir pekan)
+    # --- 9. musiman: jam (sesi Asia/Eropa/AS), hari, bulan dalam setahun
     ts = pd.to_datetime(d["timestamp"], utc=True)
-    hour, dow = ts.dt.hour, ts.dt.dayofweek
-    feats["hour_sin"] = np.sin(2 * np.pi * hour / 24)
-    feats["hour_cos"] = np.cos(2 * np.pi * hour / 24)
-    feats["dow_sin"] = np.sin(2 * np.pi * dow / 7)
-    feats["dow_cos"] = np.cos(2 * np.pi * dow / 7)
+    if "hour" in w["seasonal"]:
+        feats["hour_sin"] = np.sin(2 * np.pi * ts.dt.hour / 24)
+        feats["hour_cos"] = np.cos(2 * np.pi * ts.dt.hour / 24)
+    if "dow" in w["seasonal"]:
+        feats["dow_sin"] = np.sin(2 * np.pi * ts.dt.dayofweek / 7)
+        feats["dow_cos"] = np.cos(2 * np.pi * ts.dt.dayofweek / 7)
+    if "moy" in w["seasonal"]:
+        feats["moy_sin"] = np.sin(2 * np.pi * (ts.dt.month - 1) / 12)
+        feats["moy_cos"] = np.cos(2 * np.pi * (ts.dt.month - 1) / 12)
 
     out = pd.concat([d, pd.DataFrame(feats, index=d.index)], axis=1)
     out["atr"] = atr
@@ -256,10 +261,9 @@ def build_features(df: pd.DataFrame, cfg: Config,
 
     feature_cols = list(feats.keys())
 
-    # warm-up: EMA timeframe tinggi butuh histori agar tidak bias
-    warmup = max(cfg.htf_fast_days * bpd, 30 * bpd, 100)
+    # warm-up: indikator jendela panjang butuh histori agar tidak bias
     out = out.replace([np.inf, -np.inf], np.nan)
-    out = out.iloc[warmup:]
+    out = out.iloc[w["warmup"]:]
     if not keep_unlabeled:
         out = out[out["label"] >= 0]
     out = out.dropna(subset=feature_cols + ["atr"]).reset_index(drop=True)

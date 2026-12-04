@@ -65,12 +65,37 @@ def resolve_backend(requested: str = "auto") -> str:
     return "keras" if _keras_available() else "sklearn"
 
 
+# Semua arsitektur menerima input yang sama (window 48 candle x 50 fitur) dan
+# mengeluarkan 3 peluang (SELL, HOLD, BUY). Hanya "mlp" yang meratakan window.
+ARCHITECTURES = {
+    "mlp":         "DNN fully-connected (window diratakan jadi satu vektor)",
+    "cnn":         "CNN 1D: konvolusi pola lokal + global average pooling",
+    "lstm":        "LSTM 2 lapis",
+    "gru":         "GRU 2 lapis",
+    "bilstm":      "LSTM dua arah (bidirectional) 2 lapis",
+    "cnn_lstm":    "Conv1D + LSTM",
+    "cnn_bigru":   "Conv1D + GRU dua arah (model utama)",
+    "tcn":         "Temporal Convolutional Network: konvolusi kausal ber-dilasi + residual",
+    "transformer": "Transformer encoder: self-attention antar candle",
+}
+
+
+ARCH_LABEL = {"mlp": "MLP", "cnn": "CNN", "lstm": "LSTM", "gru": "GRU",
+              "bilstm": "BiLSTM", "cnn_lstm": "CNN-LSTM", "cnn_bigru": "CNN-BiGRU",
+              "tcn": "TCN", "transformer": "Transformer"}
+
+
+def arch_label(arch: str) -> str:
+    """Nama tampilan arsitektur, mis. 'cnn_bigru' -> 'CNN-BiGRU'."""
+    return ARCH_LABEL.get(arch, arch)
+
+
 def needs_sequence(arch: str, backend: str) -> bool:
     """
     True bila model menerima input 3D (sampel, lookback, fitur).
-    CNN-BiGRU dan LSTM butuh sekuens; MLP memakai window yang diratakan.
+    Semua arsitektur kecuali MLP butuh sekuens; MLP memakai window yang diratakan.
     """
-    return backend == "keras" and arch in ("cnn_bigru", "lstm")
+    return backend == "keras" and arch != "mlp"
 
 
 def class_weights(y: np.ndarray) -> dict[int, float]:
@@ -98,6 +123,40 @@ def oversample(X: np.ndarray, y: np.ndarray, seed: int = 42):
     return Xb[perm], yb[perm]
 
 
+_POS_LAYER = None
+
+
+def _positional_embedding_layer():
+    """
+    Embedding posisi yang dipelajari untuk Transformer (self-attention sendiri
+    tidak tahu urutan candle). Didefinisikan malas agar modul ini tetap bisa
+    diimpor tanpa TensorFlow, dan didaftarkan agar model .keras bisa dimuat.
+    """
+    global _POS_LAYER
+    if _POS_LAYER is not None:
+        return _POS_LAYER
+    from tensorflow import keras
+
+    @keras.utils.register_keras_serializable(package="btc")
+    class PositionalEmbedding(keras.layers.Layer):
+        def __init__(self, length, dim, **kw):
+            super().__init__(**kw)
+            self.length, self.dim = int(length), int(dim)
+
+        def build(self, input_shape):
+            self.pos = self.add_weight(name="pos", shape=(self.length, self.dim),
+                                       initializer="random_normal", trainable=True)
+
+        def call(self, x):
+            return x + self.pos
+
+        def get_config(self):
+            return {**super().get_config(), "length": self.length, "dim": self.dim}
+
+    _POS_LAYER = PositionalEmbedding
+    return _POS_LAYER
+
+
 # ============================================================== wrapper
 class DNNModel:
     """Model DNN klasifikasi arah harga dengan backend yang bisa ditukar."""
@@ -114,8 +173,11 @@ class DNNModel:
         self.model = None
         self.history: dict[str, list[float]] = {}
 
-        # backend sklearn tidak punya Conv1D/GRU -> turun ke MLP dengan peringatan
-        if self.backend == "sklearn" and self.arch in ("cnn_bigru", "lstm"):
+        if self.arch not in ARCHITECTURES:
+            raise ValueError(f"arsitektur '{self.arch}' tidak dikenal. "
+                             f"Pilih: {', '.join(ARCHITECTURES)}")
+        # backend sklearn hanya punya MLP -> turun ke MLP dengan peringatan
+        if self.backend == "sklearn" and self.arch != "mlp":
             print(f"   [warn] arch '{self.arch}' butuh TensorFlow. "
                   f"Pasang 'tensorflow-cpu', atau pipeline memakai MLP sklearn.")
             self.arch = "mlp"
@@ -123,7 +185,6 @@ class DNNModel:
 
     # ------------------------------------------------------ pembangunan
     def _build_keras(self):
-        import tensorflow as tf
         from tensorflow import keras
         from tensorflow.keras import layers, regularizers
 
@@ -160,6 +221,101 @@ class DNNModel:
             for u in self.cfg.dense_units:
                 x = layers.Dense(u, activation="relu", kernel_regularizer=reg)(x)
                 x = layers.Dropout(self.cfg.dropout)(x)
+
+        elif self.arch == "cnn" and self.seq_shape is not None:
+            # ---- CNN murni: tiga blok konvolusi, lalu rata-rata seluruh waktu
+            inp = keras.Input(shape=self.seq_shape)
+            x = layers.BatchNormalization()(inp)
+            for f in (64, 128):
+                x = layers.Conv1D(f, 3, padding="causal", kernel_regularizer=reg,
+                                  kernel_initializer="he_normal")(x)
+                x = layers.BatchNormalization()(x)
+                x = layers.Activation("relu")(x)
+                x = layers.MaxPooling1D(2)(x)
+                x = layers.Dropout(self.cfg.dropout)(x)
+            x = layers.Conv1D(128, 3, padding="causal", kernel_regularizer=reg,
+                              kernel_initializer="he_normal")(x)
+            x = layers.BatchNormalization()(x)
+            x = layers.Activation("relu")(x)
+            x = layers.GlobalAveragePooling1D()(x)
+            x = layers.Dense(64, activation="relu", kernel_regularizer=reg)(x)
+            x = layers.Dropout(self.cfg.dropout)(x)
+
+        elif self.arch in ("gru", "bilstm") and self.seq_shape is not None:
+            # ---- RNN 2 lapis: GRU, atau LSTM dua arah
+            inp = keras.Input(shape=self.seq_shape)
+            x = layers.BatchNormalization()(inp)
+            if self.arch == "gru":
+                x = layers.GRU(96, return_sequences=True, kernel_regularizer=reg)(x)
+                x = layers.Dropout(self.cfg.dropout)(x)
+                x = layers.GRU(48, kernel_regularizer=reg)(x)
+            else:
+                x = layers.Bidirectional(layers.LSTM(64, return_sequences=True,
+                                                     kernel_regularizer=reg))(x)
+                x = layers.Dropout(self.cfg.dropout)(x)
+                x = layers.Bidirectional(layers.LSTM(32, kernel_regularizer=reg))(x)
+            x = layers.Dropout(self.cfg.dropout)(x)
+            x = layers.Dense(64, activation="relu", kernel_regularizer=reg)(x)
+            x = layers.Dropout(self.cfg.dropout)(x)
+
+        elif self.arch == "cnn_lstm" and self.seq_shape is not None:
+            # ---- blok konvolusi yang sama dengan CNN-BiGRU, lalu LSTM satu arah
+            inp = keras.Input(shape=self.seq_shape)
+            x = layers.BatchNormalization()(inp)
+            for f in self.cfg.conv_filters:
+                x = layers.Conv1D(f, self.cfg.conv_kernel, padding="causal",
+                                  kernel_regularizer=reg, kernel_initializer="he_normal")(x)
+                x = layers.BatchNormalization()(x)
+                x = layers.Activation("relu")(x)
+                x = layers.MaxPooling1D(self.cfg.conv_pool)(x)
+                x = layers.Dropout(self.cfg.dropout)(x)
+            x = layers.LSTM(96, return_sequences=True, kernel_regularizer=reg)(x)
+            x = layers.Dropout(self.cfg.dropout)(x)
+            x = layers.LSTM(48, kernel_regularizer=reg)(x)
+            x = layers.Dropout(self.cfg.dropout)(x)
+            x = layers.Dense(64, activation="relu", kernel_regularizer=reg)(x)
+            x = layers.Dropout(self.cfg.dropout)(x)
+
+        elif self.arch == "tcn" and self.seq_shape is not None:
+            # ---- TCN: blok residual konvolusi kausal dengan dilasi 1,2,4,8.
+            # Jangkauan pandang = 1 + 2*(3-1)*(1+2+4+8) = 61 candle >= 48 (window)
+            inp = keras.Input(shape=self.seq_shape)
+            x = layers.BatchNormalization()(inp)
+            x = layers.Conv1D(64, 1, kernel_regularizer=reg)(x)
+            for d in (1, 2, 4, 8):
+                y = x
+                for _ in range(2):
+                    y = layers.Conv1D(64, 3, padding="causal", dilation_rate=d,
+                                      kernel_regularizer=reg, kernel_initializer="he_normal")(y)
+                    y = layers.BatchNormalization()(y)
+                    y = layers.Activation("relu")(y)
+                    y = layers.Dropout(self.cfg.dropout)(y)
+                x = layers.Activation("relu")(layers.Add()([x, y]))
+            # ambil langkah waktu terakhir (sudah melihat seluruh window)
+            x = layers.Cropping1D((self.seq_shape[0] - 1, 0))(x)
+            x = layers.Flatten()(x)
+            x = layers.Dense(64, activation="relu", kernel_regularizer=reg)(x)
+            x = layers.Dropout(self.cfg.dropout)(x)
+
+        elif self.arch == "transformer" and self.seq_shape is not None:
+            # ---- Transformer encoder: tiap candle "memperhatikan" candle lain
+            PositionalEmbedding = _positional_embedding_layer()
+            inp = keras.Input(shape=self.seq_shape)
+            x = layers.BatchNormalization()(inp)
+            x = layers.Dense(64, kernel_regularizer=reg)(x)
+            x = PositionalEmbedding(self.seq_shape[0], 64)(x)
+            for _ in range(2):
+                attn = layers.MultiHeadAttention(num_heads=4, key_dim=16,
+                                                 dropout=self.cfg.dropout)(x, x)
+                x = layers.LayerNormalization(epsilon=1e-6)(
+                    layers.Add()([x, layers.Dropout(self.cfg.dropout)(attn)]))
+                ff = layers.Dense(128, activation="relu", kernel_regularizer=reg)(x)
+                ff = layers.Dense(64, kernel_regularizer=reg)(ff)
+                x = layers.LayerNormalization(epsilon=1e-6)(
+                    layers.Add()([x, layers.Dropout(self.cfg.dropout)(ff)]))
+            x = layers.GlobalAveragePooling1D()(x)
+            x = layers.Dense(64, activation="relu", kernel_regularizer=reg)(x)
+            x = layers.Dropout(self.cfg.dropout)(x)
 
         elif self.arch == "lstm" and self.seq_shape is not None:
             inp = keras.Input(shape=self.seq_shape)
@@ -259,6 +415,14 @@ class DNNModel:
     def predict(self, X) -> np.ndarray:
         return self.predict_proba(X).argmax(axis=1)
 
+    def count_params(self) -> int:
+        if self.model is None:
+            return 0
+        if self.backend == "keras":
+            return int(self.model.count_params())
+        return int(sum(w.size for w in self.model.coefs_) +
+                   sum(b.size for b in self.model.intercepts_))
+
     # ------------------------------------------------- simpan / muat
     def save(self, out_dir: Path | str) -> Path:
         out_dir = Path(out_dir)
@@ -293,6 +457,7 @@ class DNNModel:
                   seed=meta.get("seed"))
         if obj.backend == "keras":
             from tensorflow import keras
+            _positional_embedding_layer()          # daftarkan lapisan kustom
             obj.model = keras.models.load_model(out_dir / "model.keras", compile=False)
         else:
             import joblib
@@ -348,6 +513,10 @@ class DNNEnsemble:
 
     def predict(self, X) -> np.ndarray:
         return self.predict_proba(X).argmax(axis=1)
+
+    def count_params(self) -> int:
+        """Jumlah parameter SATU anggota ensemble (ukuran arsitektur)."""
+        return self.members[0].count_params()
 
     def save(self, out_dir: Path | str) -> Path:
         out_dir = Path(out_dir)

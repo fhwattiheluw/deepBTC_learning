@@ -36,7 +36,7 @@ import pandas as pd
 from shared.backtest import decide, position_size
 from shared.config import CLASS_NAMES, Config, json_safe
 from model_building.features import build_features, transform_live
-from model_building.model_dnn import DNNEnsemble, needs_sequence
+from model_building.model_dnn import DNNEnsemble, arch_label, needs_sequence
 from model_building.walk_forward import FRAME_COLS
 from shared.registry import final_dir, fold_dirs, read_manifest, resolve
 from develop.monitoring import log_prediction
@@ -51,8 +51,12 @@ def load_bundle(model: str | Path | None = None) -> dict:
     run_dir = resolve(model)
     cfg = Config.load(run_dir / "config.json")
     fdir = final_dir(run_dir)
-    ens = DNNEnsemble.load(fdir, cfg)
-    scaler = joblib.load(fdir / "scaler.joblib")
+    # run hasil compare_models.py tanpa --with-final hanya punya model fold:
+    # tetap bisa disimulasikan (walkforward/replay), tetapi tidak untuk live
+    has_final = ((fdir / "ensemble_meta.json").exists()
+                 or (fdir / "model_meta.json").exists())
+    ens = DNNEnsemble.load(fdir, cfg) if has_final else None
+    scaler = joblib.load(fdir / "scaler.joblib") if has_final else None
     meta = {}
     mp = run_dir / "metrics.json"
     if mp.exists():
@@ -125,6 +129,15 @@ def verify_against_training(pred: pd.DataFrame, run_dir: Path) -> dict | None:
     diff = np.abs(m[cols].to_numpy() - m[[c + "_train" for c in cols]].to_numpy())
     return {"n": int(len(m)), "max_abs_diff": float(diff.max()),
             "label_sama_pct": float((m["pred_label"] == m["pred_label_train"]).mean() * 100)}
+
+
+def require_final(bundle: dict) -> None:
+    if bundle["model"] is None:
+        raise SystemExit(
+            f"Run {bundle['run_dir'].name} tidak punya model final (dibuat oleh "
+            f"compare_models.py tanpa --with-final). Pakai --mode walkforward / replay, "
+            f"atau latih model lengkap: python model_building/train_model.py "
+            f"--arch {bundle['cfg'].arch}")
 
 
 def predict_frame(bundle: dict, df_raw: pd.DataFrame) -> pd.DataFrame:
@@ -243,6 +256,7 @@ def main() -> None:
     if not a.json and cfg.source != trained_src:
         print(f"   sumber data live: {cfg.source} (training memakai {trained_src})")
     df_raw = collect(cfg, use_cache=not a.no_cache, verbose=not a.json)
+    require_final(bundle)
     pred = predict_frame(bundle, df_raw)
 
     stale = check_freshness(pred, cfg)
@@ -267,7 +281,7 @@ def main() -> None:
         print(json.dumps(json_safe(signals), indent=2))
         return
 
-    print("\n=== SINYAL TRADING (model CNN-BiGRU) ===")
+    print(f"\n=== SINYAL TRADING (model {arch_label(cfg.arch)}) ===")
     if stale:
         print(f"[PERINGATAN] {stale}")
     if cfg.prob_threshold > 1:

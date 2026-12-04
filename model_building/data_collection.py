@@ -25,7 +25,8 @@ if str(_ROOT) not in _sys.path:
 
 import argparse
 import time
-from datetime import datetime, timezone
+from datetime import timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -134,11 +135,15 @@ def _download(url: str, dest, timeout: int = 600) -> None:
     meninggalkan file terpotong yang kemudian dianggap cache valid."""
     dest = Path(dest)
     tmp = dest.with_name(dest.name + ".part")
-    with requests.get(url, headers=HEADERS, timeout=timeout, stream=True) as r:
-        r.raise_for_status()
-        with open(tmp, "wb") as fh:
-            for chunk in r.iter_content(chunk_size=1 << 20):
-                fh.write(chunk)
+    try:
+        with requests.get(url, headers=HEADERS, timeout=timeout, stream=True) as r:
+            r.raise_for_status()
+            with open(tmp, "wb") as fh:
+                for chunk in r.iter_content(chunk_size=1 << 20):
+                    fh.write(chunk)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     tmp.replace(dest)
 
 

@@ -69,17 +69,17 @@ if str(_ROOT) not in _sys.path:
     _sys.path.insert(0, str(_ROOT))
 
 import argparse
-import json
 from pathlib import Path
-import numpy as np
+
 import pandas as pd
 
 from shared import viz
 from shared.backtest import Backtester, EXIT_REASONS, compute_stats
 from shared.config import REPORT_DIR, Config, dump_json
 from model_building.data_collection import collect
+from model_building.model_dnn import arch_label
 from develop.deployment import (load_bundle, predict_folds, predict_frame,
-                                verify_against_training)
+                                require_final, verify_against_training)
 
 # ======================================================================
 # Laporan
@@ -87,7 +87,7 @@ from develop.deployment import (load_bundle, predict_folds, predict_frame,
 def print_report(s: dict, cfg: Config) -> None:
     line = "=" * 72
     sub = "-" * 72
-    print(f"\n{line}\n HASIL SIMULASI TRADING BTC — MODEL CNN-BiGRU\n{line}")
+    print(f"\n{line}\n HASIL SIMULASI TRADING BTC — MODEL {arch_label(cfg.arch)}\n{line}")
     print(f" Periode   : {s['periode_mulai']}  ->  {s['periode_akhir']}")
     print(f" Jumlah bar: {s['jumlah_bar']} ({cfg.interval})")
     sizing = (f"risiko {cfg.risk_pct*100:.1f}% ekuitas/posisi" if cfg.sizing == "risk"
@@ -171,7 +171,7 @@ def plot_equity(curve: pd.DataFrame, trades: pd.DataFrame, cfg: Config, path) ->
     strat = curve["equity"] / cfg.initial_capital * 100 - 100
     bh = curve["price"] / curve["price"].iloc[0] * 100 - 100
 
-    ax.plot(t, strat, color=viz.S1, linewidth=2, label="Strategi CNN-BiGRU")
+    ax.plot(t, strat, color=viz.S1, linewidth=2, label=f"Strategi {arch_label(cfg.arch)}")
     ax.plot(t, bh, color=viz.S2, linewidth=2, label="Buy & Hold")
     ax.axhline(0, color=viz.NEUTRAL, linewidth=1)
 
@@ -183,7 +183,8 @@ def plot_equity(curve: pd.DataFrame, trades: pd.DataFrame, cfg: Config, path) ->
                 xytext=(6, 0), textcoords="offset points", color=viz.TEXT,
                 fontsize=9, va="center")
 
-    viz.style_axes(ax, "Kurva ekuitas — strategi CNN-BiGRU vs Buy & Hold (out-of-sample)",
+    viz.style_axes(ax, f"Kurva ekuitas — strategi {arch_label(cfg.arch)} vs Buy & Hold "
+                   "(out-of-sample)",
                    "waktu", "return kumulatif (%)")
     ax.legend(frameon=False, fontsize=9, labelcolor=viz.TEXT_2, loc="upper left")
     viz.save(fig, path)
@@ -246,7 +247,7 @@ def load_data_for_run(cfg: Config, manifest: dict, source: str | None,
 # MAIN
 # ======================================================================
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Simulasi trading BTC dengan model CNN-BiGRU")
+    ap = argparse.ArgumentParser(description="Simulasi trading BTC dengan model deep learning tersimpan")
     ap.add_argument("--model", default=None,
                     help="nama run di models/ (default: models/LATEST)")
     ap.add_argument("--mode", default="walkforward",
@@ -340,6 +341,7 @@ def main() -> None:
 
     else:   # forward
         df_raw = load_data_for_run(cfg, manifest, a.source, a.no_cache, live=True)
+        require_final(bundle)
         pred = predict_frame(bundle, df_raw)
         pred["timestamp"] = pd.to_datetime(pred["timestamp"], utc=True)
         if scheme == "walkforward":
@@ -362,7 +364,7 @@ def main() -> None:
             signal_mode = "model final, forward test (out-of-sample)"
         else:
             in_sample = pd.Timestamp(a.start, tz="UTC") < oos_start
-            print(f"   sinyal   : MODEL FINAL dimuat dari disk")
+            print("   sinyal   : MODEL FINAL dimuat dari disk")
             if in_sample:
                 print(f"   PERINGATAN: periode sebelum {oos_start} sudah dilihat model final "
                       f"saat training -> hasil\n              di bagian itu IN-SAMPLE "
@@ -412,7 +414,7 @@ def main() -> None:
                 "exit_reason", "net_pnl", "r_multiple", "equity_after"]
         print(trades[cols].tail(10).to_string(index=False))
 
-    print(f"\n Berkas keluaran:")
+    print("\n Berkas keluaran:")
     print(f"   {trades_path}                 (log semua posisi)")
     print(f"   {REPORT_DIR/'equity_curve.png'}        (grafik ekuitas)")
     print(f"   {REPORT_DIR/'exit_reasons.png'}        (PnL per alasan keluar)")

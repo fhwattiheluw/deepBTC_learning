@@ -49,7 +49,6 @@ if str(_ROOT) not in _sys.path:
     _sys.path.insert(0, str(_ROOT))
 
 import argparse
-import json
 import platform
 from datetime import datetime, timezone
 
@@ -67,7 +66,8 @@ from shared.drift import build_reference
 from shared.registry import new_run_dir, set_latest, write_manifest
 from model_building.data_collection import collect
 from model_building.features import build_features, prepare_dataset, prepare_fold
-from model_building.model_dnn import DNNEnsemble, resolve_backend, needs_sequence
+from model_building.model_dnn import (ARCHITECTURES, DNNEnsemble, arch_label,
+                                      needs_sequence, resolve_backend)
 from model_building.walk_forward import (NO_TRADE, full_fold, run_walk_forward,
                                          summarize_folds)
 
@@ -211,7 +211,7 @@ def plot_training_curve(history: dict, path) -> None:
     viz.save(fig, path)
 
 
-def plot_folds(fold_info: list[dict], path) -> None:
+def plot_folds(fold_info: list[dict], path, arch: str = "cnn_bigru") -> None:
     """ROI out-of-sample strategi vs Buy & Hold per fold walk-forward."""
     if not fold_info:
         return
@@ -222,7 +222,7 @@ def plot_folds(fold_info: list[dict], path) -> None:
     bh = [r.get("buy_hold_pct", 0.0) for r in fold_info]
     labels = [f"fold {r['fold']}\n{r['test_mulai'][:10]}" for r in fold_info]
 
-    b1 = ax.bar(x - w / 2 - 0.01, strat, width=w, color=viz.S1, label="Strategi CNN-BiGRU")
+    b1 = ax.bar(x - w / 2 - 0.01, strat, width=w, color=viz.S1, label=f"Strategi {arch_label(arch)}")
     b2 = ax.bar(x + w / 2 + 0.01, bh, width=w, color=viz.S2, label="Buy & Hold")
     ax.axhline(0, color=viz.NEUTRAL, linewidth=1)
     span = max(max(map(abs, strat + bh)), 1.0)
@@ -295,8 +295,8 @@ def main() -> None:
     ap.add_argument("--stop-loss-atr", type=float, default=Config.stop_loss_atr)
     ap.add_argument("--take-profit-atr", type=float, default=Config.take_profit_atr)
     ap.add_argument("--backend", default="auto", choices=["auto", "keras", "sklearn"])
-    ap.add_argument("--arch", default="cnn_bigru",
-                    choices=["cnn_bigru", "lstm", "mlp"])
+    ap.add_argument("--arch", default="cnn_bigru", choices=list(ARCHITECTURES),
+                    help="arsitektur deep learning (lihat compare_models.py)")
     ap.add_argument("--validation", default="walkforward",
                     choices=["walkforward", "holdout"],
                     help="walkforward = uji berjalan antiwaktu (disarankan)")
@@ -372,7 +372,7 @@ def main() -> None:
             raise SystemExit(f"\n   [BERHENTI] {exc}")
         fold_summary = summarize_folds(fold_info)
 
-        print(f"\n   --- RINGKASAN ANTAR FOLD ---")
+        print("\n   --- RINGKASAN ANTAR FOLD ---")
         print(f"   accuracy rata-rata : {fold_summary['accuracy_mean']:.4f} "
               f"± {fold_summary['accuracy_std']:.4f} "
               f"(min {fold_summary['accuracy_min']:.4f}, "
@@ -403,7 +403,7 @@ def main() -> None:
         plot_confusion(res_oos["confusion_matrix"],
                        REPORT_DIR / "confusion_matrix.png",
                        "Confusion matrix — prediksi out-of-sample walk-forward")
-        plot_folds(fold_info, REPORT_DIR / "walkforward_folds.png")
+        plot_folds(fold_info, REPORT_DIR / "walkforward_folds.png", cfg.arch)
         (REPORT_DIR / "class_report.txt").write_text(
             f"WALK-FORWARD OOS\n{res_oos['report']}", encoding="utf-8")
 

@@ -59,9 +59,10 @@ deepBTC_learning/
 ├── model_building/        # TAHAP 1-4 : membuat model
 │   ├── data_collection.py     1. Pengumpulan data OHLCV (Binance / Yahoo)
 │   ├── features.py            2. Pra-pemrosesan & feature engineering
-│   ├── model_dnn.py           3. Arsitektur CNN-BiGRU (Conv1D + BiGRU + Dense)
+│   ├── model_dnn.py           3. 9 arsitektur DL (utama: CNN-BiGRU)
 │   ├── walk_forward.py        4. Walk-Forward Validation (fold antiwaktu)
-│   └── train_model.py            Orkestrator training + evaluasi model
+│   ├── train_model.py            Orkestrator training + evaluasi model
+│   └── compare_models.py         Perbandingan arsitektur dengan kondisi identik
 │
 ├── develop/               # TAHAP 5 + SIMULASI : memakai model
 │   ├── deployment.py          Muat model, hasilkan sinyal + level SL/TP
@@ -93,7 +94,7 @@ tidak pernah berbeda.
 |---|---|---|
 | 1. Pengumpulan Data | `model_building/data_collection.py` | Unduh OHLCV dari Binance (fallback Yahoo Finance), pembersihan, deteksi gap, cache CSV |
 | 2. Pra-pemrosesan & Feature Engineering | `model_building/features.py` | 50 fitur: anatomi candle, momentum ternormalisasi volatilitas, konteks timeframe harian, RSI, MACD, ADX, Bollinger %B, ATR & rezim volatilitas, volume, struktur pasar, musiman; **label triple-barrier**; scaling, windowing, purge |
-| 3. Deep Neural Network | `model_building/model_dnn.py` | **CNN-BiGRU** (ensemble K seed): Conv1D(64) → Conv1D(128) → BiGRU(96) → BiGRU(48) → Dense(64) → softmax 3 kelas, dengan BatchNorm + Dropout + L2. Alternatif: `lstm`, `mlp`; fallback scikit-learn MLP bila TensorFlow tidak ada |
+| 3. Deep Neural Network | `model_building/model_dnn.py` | **CNN-BiGRU** (ensemble K seed): Conv1D(64) → Conv1D(128) → BiGRU(96) → BiGRU(48) → Dense(64) → softmax 3 kelas, dengan BatchNorm + Dropout + L2. 8 arsitektur lain untuk perbandingan: `mlp`, `cnn`, `lstm`, `gru`, `bilstm`, `cnn_lstm`, `tcn`, `transformer`; fallback scikit-learn MLP bila TensorFlow tidak ada |
 | 4. Evaluasi Model | `model_building/walk_forward.py`, `train_model.py` | **Walk-Forward Validation** (expanding/rolling + purge gap), kalibrasi threshold di validasi tiap fold (SQN), ROI/Sharpe/MDD per fold, confusion matrix OOS |
 | 5. Deployment & Monitoring | `develop/deployment.py`, `develop/monitoring.py` | Simpan/muat artifact, hasilkan sinyal + level SL/TP, pantau data drift (PSI) & performance decay |
 | **Simulasi trading** | `develop/simulate_trading.py` | Backtest bar-per-bar dengan fee, slippage, stop loss, take profit, laporan PnL lengkap |
@@ -131,8 +132,8 @@ python model_building/train_model.py --years 6
 # skema rolling (panjang blok train tetap) dengan 8 fold
 python model_building/train_model.py --wf-scheme rolling --n-folds 8
 
-# arsitektur lain, atau validasi holdout tunggal (cara lama)
-python model_building/train_model.py --arch lstm
+# arsitektur lain (lihat tabel di bawah), atau validasi holdout tunggal (cara lama)
+python model_building/train_model.py --arch tcn
 python model_building/train_model.py --arch mlp --validation holdout
 
 # bila API bursa diblokir: data BTC/USD asli Bitstamp yang di-hosting di GitHub
@@ -159,6 +160,60 @@ fold 3:  [======= train =======][val][purge][ test ]
 Scaler **dan** bobot model dilatih ulang dari nol di tiap fold, hanya dengan data
 sebelum blok ujinya. Model setiap fold **disimpan**, sehingga simulasi bisa
 memuatnya lagi dan memprediksi periode ujinya masing-masing.
+
+### Bandingkan arsitektur deep learning
+
+`compare_models.py` melatih beberapa arsitektur dengan kondisi yang **identik**
+lalu menyusun tabel dan grafik perbandingan. Yang sama untuk semua: candle yang
+persis sama, 50 fitur, label triple-barrier, fold walk-forward, seed, jumlah
+epoch, kalibrasi threshold, dan mesin backtest (fee, slippage, stop loss, ukuran
+posisi). Satu-satunya yang berbeda adalah jaringan saraf yang membaca window
+48 candle × 50 fitur.
+
+| `--arch` | Cara membaca window 48 candle | Parameter |
+|---|---|---:|
+| `mlp` | DNN fully-connected; window diratakan jadi satu vektor (tanpa urutan waktu) | 667.395 |
+| `cnn` | Conv1D: pola candlestick lokal (3 candle), lalu global average pooling | 93.579 |
+| `lstm` | LSTM 2 lapis: memori jangka panjang, membaca kiri → kanan | 84.435 |
+| `gru` | GRU 2 lapis: seperti LSTM, gerbang lebih sedikit | 67.179 |
+| `bilstm` | LSTM dua arah 2 lapis | 104.651 |
+| `cnn_lstm` | Conv1D meringkas pola lokal, LSTM membaca urutannya | 152.907 |
+| `cnn_bigru` | **model utama**: Conv1D, lalu GRU dua arah | 241.611 |
+| `tcn` | Temporal Convolutional Network: konvolusi kausal ber-dilasi 1/2/4/8 + residual; jangkauan pandang 61 candle ≥ window 48 | 108.683 |
+| `transformer` | Transformer encoder: self-attention 4 head antar candle + positional embedding | 77.835 |
+
+```bash
+# semua 9 arsitektur (ensemble 1 per arsitektur agar waktu wajar)
+python model_building/compare_models.py --source bitstamp --tag uji1
+
+# bertahap: tag yang sama menggabungkan hasil, data dikunci ke snapshot pertama
+python model_building/compare_models.py --tag uji1 --archs mlp cnn lstm gru
+python model_building/compare_models.py --tag uji1 --archs bilstm cnn_lstm cnn_bigru tcn transformer
+
+# ulangi dengan seed lain, lalu gabungkan (rata-rata, min, maks per arsitektur)
+python model_building/compare_models.py --source bitstamp --tag uji1_seed7 --seed 7 --data-from uji1
+python model_building/compare_models.py --aggregate uji1 uji1_seed7 --tag uji1_gabungan
+
+# buat ulang tabel & grafik saja
+python model_building/compare_models.py --tag uji1 --summary-only
+```
+
+Satu run per arsitektur **tidak cukup** untuk memeringkat: hasil satu arsitektur
+bisa berubah dari untung ke rugi hanya karena seed berbeda. `--aggregate`
+menggabungkan beberapa tag yang identik kecuali seed-nya (tag yang berbeda
+data atau pengaturannya ditolak) dan mengurutkan menurut Sharpe rata-rata.
+
+Keluaran → `reports/compare/<tag>/`: `perbandingan.md` / `.csv` (ROI, ROI per
+tahun, Sharpe, Max DD, jumlah posisi, profit factor, SQN, fold untung, balanced
+accuracy, AUC, edge sinyal, waktu training), `perbandingan_roi_sharpe.png`, dan
+`perbandingan_ekuitas.png`. Tag yang sudah ada menolak pengaturan yang berbeda
+(seed, epoch, fold, …) supaya perbandingannya tetap adil.
+
+Setiap arsitektur juga disimpan sebagai run di `models/` (tanpa mengubah
+`models/LATEST`), jadi bisa disimulasikan dengan
+`python develop/simulate_trading.py --model <run>`. Secara default hanya model
+fold yang dilatih (cukup untuk mode `walkforward` dan `replay`); tambahkan
+`--with-final` bila ingin model final untuk sinyal live.
 
 ### 2) Simulasi trading dengan model tersimpan
 
@@ -243,10 +298,12 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-20 tes untuk bagian yang, bila salah, membuat backtest menipu: fitur tidak
-boleh mengintip masa depan, label triple-barrier dicocokkan dengan perhitungan
-brute-force, matematika eksekusi (entry di open berikutnya, SL didahulukan,
-gap, fee, ukuran posisi 1%), purge walk-forward, pembersihan data, dan PSI.
+39 tes, terutama untuk bagian yang, bila salah, membuat backtest menipu: fitur
+tidak boleh mengintip masa depan, label triple-barrier dicocokkan dengan
+perhitungan brute-force, matematika eksekusi (entry di open berikutnya, SL
+didahulukan, gap, fee, ukuran posisi 1%), purge walk-forward, pembersihan data,
+dan PSI. Ditambah uji bahwa kesembilan arsitektur bisa dilatih, disimpan, dan
+dimuat ulang dengan prediksi identik (dilewati bila TensorFlow tidak ada).
 Tes ini sudah diverifikasi dengan *mutation testing*: tujuh bug yang sengaja
 dimasukkan kembali semuanya tertangkap.
 

@@ -341,3 +341,151 @@ def test_only_one_hour_timeframe_is_supported():
 
 def test_default_history_is_eight_years():
     assert Config().history_days == 2922 and Config().interval == "1h"
+
+
+# ============================================================ arsitektur
+def _has_tf():
+    try:
+        import tensorflow  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(not _has_tf(), reason="TensorFlow tidak terpasang")
+@pytest.mark.parametrize("arch", ["mlp", "cnn", "lstm", "gru", "bilstm", "cnn_lstm",
+                                  "cnn_bigru", "tcn", "transformer"])
+def test_every_architecture_trains_saves_and_reloads_identically(arch, tmp_path):
+    from model_building.model_dnn import DNNModel, needs_sequence
+    cfg = Config(epochs=1, patience=1, batch_size=32)
+    rng = np.random.default_rng(0)
+    T, F = 16, 6
+    X = rng.normal(size=(96, T, F)).astype("float32")
+    y = rng.integers(0, 3, 96)
+    seq = needs_sequence(arch, "keras")
+    Xi = X if seq else X.reshape(96, -1)
+    m = DNNModel(cfg, T * F, backend="keras", arch=arch, seq_shape=(T, F) if seq else None)
+    m.fit(Xi[:80], y[:80], Xi[80:], y[80:], verbose=False)
+    p = m.predict_proba(Xi)
+    assert p.shape == (96, 3)
+    np.testing.assert_allclose(p.sum(axis=1), 1.0, atol=1e-5)
+    m.save(tmp_path)
+    np.testing.assert_allclose(DNNModel.load(tmp_path, cfg).predict_proba(Xi), p, atol=1e-6)
+    assert m.count_params() > 0
+
+
+def test_unknown_architecture_is_rejected():
+    from model_building.model_dnn import DNNModel
+    with pytest.raises(ValueError, match="tidak dikenal"):
+        DNNModel(Config(), 10, backend="sklearn", arch="resnet")
+
+
+def test_compare_summary_ranks_by_sharpe_and_writes_files(tmp_path):
+    from model_building.compare_models import load_rows, write_table
+    base = {"deskripsi": "-", "parameter": 1000, "waktu_menit": 1.0,
+            "balanced_accuracy": 0.4, "roc_auc": 0.6, "log_loss": 1.0,
+            "edge_sinyal_pct": 0.1, "roi_tahunan_pct": 1.0, "max_drawdown_pct": -5.0,
+            "posisi": 10, "win_rate_pct": 50.0, "profit_factor": 1.1, "sqn": 0.5,
+            "fold_untung": "1/2", "fold_aktif": 2, "buy_hold_pct": -3.0,
+            "periode": "2025-01-01 -> 2025-06-01", "ensemble": 1, "seed": 42, "run": "x"}
+    for arch, sharpe, roi in (("lstm", 0.2, 1.0), ("tcn", 1.5, 6.0), ("mlp", -0.3, -2.0)):
+        dump_json(tmp_path / f"{arch}.json", {**base, "arsitektur": arch,
+                                              "sharpe": sharpe, "roi_pct": roi})
+    dump_json(tmp_path / "pengaturan.json", {"seed": 42})   # bukan hasil arsitektur
+    df = load_rows(tmp_path)
+    assert list(df["arsitektur"]) == ["mlp", "lstm", "tcn"]  # urutan registry
+    write_table(df, tmp_path)
+    md = (tmp_path / "perbandingan.md").read_text()
+    assert md.index("| tcn |") < md.index("| lstm |") < md.index("| mlp |")
+    assert (tmp_path / "perbandingan.csv").exists()
+
+
+def test_download_is_atomic_and_cleans_partial_file(tmp_path, monkeypatch):
+    """_download menulis ke .part lalu rename; unduhan gagal tidak meninggalkan file."""
+    from model_building import data_collection as dc
+
+    class Resp:
+        def __init__(self, chunks, fail=False):
+            self.chunks, self.fail = chunks, fail
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def raise_for_status(self): pass
+        def iter_content(self, chunk_size):
+            for c in self.chunks:
+                yield c
+            if self.fail:
+                raise ConnectionError("putus")
+
+    dest = tmp_path / "x.csv.gz"
+    monkeypatch.setattr(dc.requests, "get", lambda *a, **k: Resp([b"ab", b"cd"]))
+    dc._download("https://contoh/x", str(dest))
+    assert dest.read_bytes() == b"abcd" and not list(tmp_path.glob("*.part"))
+
+    dest2 = tmp_path / "y.csv.gz"
+    monkeypatch.setattr(dc.requests, "get", lambda *a, **k: Resp([b"ab"], fail=True))
+    with pytest.raises(ConnectionError):
+        dc._download("https://contoh/y", str(dest2))
+    assert not dest2.exists() and not list(tmp_path.glob("*.part"))
+
+
+def test_aggregate_across_seeds_ranks_by_mean_and_rejects_mismatch(tmp_path, monkeypatch):
+    from model_building import compare_models as cm
+    monkeypatch.setattr(cm, "COMPARE_DIR", tmp_path)
+    base = {"deskripsi": "-", "parameter": 1000, "waktu_menit": 1.0,
+            "balanced_accuracy": 0.4, "roc_auc": 0.6, "log_loss": 1.0,
+            "edge_sinyal_pct": 0.1, "roi_tahunan_pct": 1.0, "max_drawdown_pct": -5.0,
+            "posisi": 10, "win_rate_pct": 50.0, "profit_factor": 1.1, "sqn": 0.5,
+            "fold_untung": "1/2", "fold_aktif": 2, "buy_hold_pct": -3.0,
+            "periode": "2025-01-01 -> 2025-06-01", "ensemble": 1, "run": "x"}
+    # gru menang di seed 1 tetapi kalah rata-rata dari tcn
+    res = {1: {"gru": (3.0, 2.0), "tcn": (2.0, 1.5)},
+           2: {"gru": (-4.0, -1.0), "tcn": (1.0, 0.8)}}
+    for seed, archs in res.items():
+        d = tmp_path / f"s{seed}"
+        d.mkdir()
+        dump_json(d / "pengaturan.json", {"source": "x", "n_candle": 100, "seed": seed})
+        for arch, (roi, sh) in archs.items():
+            dump_json(d / f"{arch}.json", {**base, "arsitektur": arch, "seed": seed,
+                                           "roi_pct": roi, "sharpe": sh})
+    out = cm.aggregate(["s1", "s2"], tmp_path / "gab")
+    assert list(out["arsitektur"]) == ["tcn", "gru"]
+    g = out.set_index("arsitektur")
+    assert g.loc["gru", "roi_rata_pct"] == -0.5 and g.loc["gru", "seed_untung"] == 1
+    assert g.loc["tcn", "seed_untung"] == 2 and g.loc["tcn", "sharpe_rata"] == 1.15
+    assert (tmp_path / "gab" / "gabungan.md").exists()
+
+    dump_json(tmp_path / "s2" / "pengaturan.json", {"source": "x", "n_candle": 99, "seed": 2})
+    with pytest.raises(SystemExit, match="berbeda selain seed"):
+        cm.aggregate(["s1", "s2"], tmp_path / "gab2")
+
+
+def test_data_from_reuses_snapshot_of_another_tag(tmp_path, monkeypatch):
+    """Seed berbeda harus memakai candle yang persis sama dengan tag sumbernya."""
+    import sys
+    from model_building import compare_models as cm
+    monkeypatch.setattr(cm, "COMPARE_DIR", tmp_path)
+    src = tmp_path / "a"
+    src.mkdir()
+    ts = pd.date_range("2024-01-01", periods=5, freq="h", tz="UTC")
+    pd.DataFrame({"timestamp": ts, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0,
+                  "volume": 1.0}).to_csv(src / "data.csv.gz", index=False)
+    dump_json(src / "pengaturan.json", {"data_start": str(ts[0]), "data_end": str(ts[-1]),
+                                        "n_candle": 5, "seed": 42})
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_features(df, cfg):          # hentikan main() tepat setelah data dimuat
+        seen["df"] = df
+        raise Stop
+
+    monkeypatch.setattr(cm, "collect", lambda *a, **k: pytest.fail("tidak boleh unduh"))
+    monkeypatch.setattr(cm, "build_features", fake_features)
+    monkeypatch.setattr(sys, "argv", ["x", "--tag", "b", "--seed", "7", "--data-from", "a",
+                                      "--archs", "mlp"])
+    with pytest.raises(Stop):
+        cm.main()
+    assert len(seen["df"]) == 5 and seen["df"]["timestamp"].iloc[-1] == ts[-1]
+    s = json.loads((tmp_path / "b" / "pengaturan.json").read_text())
+    assert s["n_candle"] == 5 and s["seed"] == 7

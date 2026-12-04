@@ -49,7 +49,7 @@ class Config:
 
     # ---------------- 3. Model DNN ----------------
     backend: str = "auto"            # auto | keras | sklearn
-    arch: str = "cnn_bigru"          # cnn_bigru | lstm | mlp
+    arch: str = "cnn_bigru"          # lihat ARCHITECTURES di model_building/model_dnn.py
     # --- CNN-BiGRU: Conv1D membaca pola candlestick lokal,
     #     BiGRU menganalisis tren dua arah, Dense -> softmax 3 kelas
     conv_filters: tuple = (64, 128)  # jumlah filter tiap lapisan Conv1D

@@ -29,8 +29,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from shared.config import (ARTIFACT_DIR, LOG_DIR, CLASS_NAMES, CLASS_LONG,
-                           CLASS_SHORT, Config, json_safe)
+from shared.config import (LOG_DIR, CLASS_NAMES, CLASS_LONG, CLASS_SHORT, Config,
+                           json_safe)
 from shared.drift import check_drift, load_reference
 from shared.registry import resolve
 
@@ -134,7 +134,7 @@ def rolling_performance(cfg: Config, window: int = 200, path: Path = PRED_LOG) -
 # CLI
 # ======================================================================
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Monitoring model BTC CNN-BiGRU")
+    ap = argparse.ArgumentParser(description="Monitoring model BTC deep learning")
     ap.add_argument("--check", action="store_true", help="cek data drift (PSI)")
     ap.add_argument("--performance", action="store_true",
                     help="isi label aktual di log lalu hitung performa live")

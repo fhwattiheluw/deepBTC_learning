@@ -201,7 +201,9 @@ python model_building/compare_models.py --tag uji1 --summary-only
 Satu run per arsitektur **tidak cukup** untuk memeringkat: hasil satu arsitektur
 bisa berubah dari untung ke rugi hanya karena seed berbeda. `--aggregate`
 menggabungkan beberapa tag yang identik kecuali seed-nya (tag yang berbeda
-data atau pengaturannya ditolak) dan mengurutkan menurut Sharpe rata-rata.
+data atau pengaturannya ditolak), mengurutkan menurut Sharpe rata-rata, lalu
+menjalankan **uji permutasi**: apakah arsitektur teratas memang lebih baik,
+atau hanya terlihat unggul karena dipilih dari banyak kandidat?
 
 Keluaran → `reports/compare/<tag>/`: `perbandingan.md` / `.csv` (ROI, ROI per
 tahun, Sharpe, Max DD, jumlah posisi, profit factor, SQN, fold untung, balanced
@@ -298,7 +300,7 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-39 tes, terutama untuk bagian yang, bila salah, membuat backtest menipu: fitur
+40 tes, terutama untuk bagian yang, bila salah, membuat backtest menipu: fitur
 tidak boleh mengintip masa depan, label triple-barrier dicocokkan dengan
 perhitungan brute-force, matematika eksekusi (entry di open berikutnya, SL
 didahulukan, gap, fee, ukuran posisi 1%), purge walk-forward, pembersihan data,
@@ -461,6 +463,81 @@ sebaran hasil dengan beberapa seed:
 python model_building/train_model.py --source bitstamp
 for s in 1 2 3 4 5; do python model_building/train_model.py --source bitstamp --seed $s && python develop/simulate_trading.py | grep "ROI  "; done
 ```
+
+### Perbandingan 9 arsitektur deep learning — 3 seed
+
+Sembilan arsitektur dilatih dengan `compare_models.py` dalam kondisi identik:
+70.098 candle 1 jam yang persis sama (Des 2018 – Des 2026, snapshot dikunci),
+50 fitur, label triple-barrier, walk-forward 5 fold, early stopping, kalibrasi
+threshold, dan backtest yang sama. Tiap arsitektur dilatih dengan 3 seed
+(42, 7, 123) → 27 run, ±7 jam di 2 CPU. Satu model per fold (ensemble 1),
+sedangkan model LATEST memakai ensemble 3, jadi angkanya tidak bisa
+dibandingkan langsung dengan tabel di atas. Out-of-sample Jul 2024 → Des 2026,
+buy & hold −6,36%. Diurutkan menurut Sharpe rata-rata.
+
+| Arsitektur | ROI seed 7 | ROI seed 42 | ROI seed 123 | ROI rata-rata | Seed untung | Sharpe rata-rata | Max DD rata-rata | AUC | Parameter | Menit/run |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Transformer | +16,98% | +4,38% | +6,69% | **+9,35%** | 3/3 | 0,44 | −12,26% | 0,617 | 77.835 | 18 |
+| LSTM | −7,23% | +12,23% | +7,75% | **+4,25%** | 2/3 | 0,26 | −15,56% | 0,617 | 84.435 | 11 |
+| GRU | +7,53% | −9,75% | +18,12% | **+5,30%** | 2/3 | 0,23 | −16,90% | 0,628 | 67.179 | 14 |
+| BiLSTM | +4,41% | +1,48% | −1,43% | **+1,49%** | 2/3 | 0,11 | −15,08% | 0,620 | 104.651 | 13 |
+| MLP | −7,31% | −5,04% | +26,29% | **+4,65%** | 1/3 | 0,10 | −13,08% | 0,621 | 667.395 | 3 |
+| CNN-LSTM | −5,86% | +6,08% | −0,68% | **−0,15%** | 1/3 | 0,02 | −11,85% | 0,616 | 152.907 | 8 |
+| TCN | −1,86% | −1,09% | −2,40% | **−1,78%** | 0/3 | −0,08 | −11,13% | 0,624 | 108.683 | 49 |
+| CNN | +10,18% | −2,74% | −17,14% | **−3,23%** | 1/3 | −0,18 | −15,10% | 0,609 | 93.579 | 5 |
+| CNN-BiGRU | −7,09% | −7,79% | +3,07% | **−3,94%** | 1/3 | −0,19 | −13,43% | 0,622 | 241.611 | 14 |
+
+![ROI dan Sharpe per seed untuk 9 arsitektur](docs/img/perbandingan_arsitektur_3seed.png)
+
+Titik abu-abu = satu seed, garis biru = rata-rata. Hasil lengkap tiap seed
+(tabel, JSON per arsitektur, grafik) ada di `docs/compare/`.
+
+**Cara membaca hasil ini dengan jujur:**
+
+* **Tidak ada pemenang yang terbukti.** Uji permutasi: bila ke-27 run itu
+  dibagi ulang secara acak ke 9 "arsitektur palsu", arsitektur "terbaik" hasil
+  pembagian acak itu rata-rata ROI-nya +10,4% — lebih tinggi daripada
+  Transformer (+9,35%). p = 0,46 untuk Sharpe dan 0,65 untuk ROI. Peluang
+  minimal satu arsitektur untung di ketiga seed hanya karena kebetulan: 68%.
+* **Seed lebih menentukan daripada arsitektur.** Simpangan baku ROI di dalam
+  satu arsitektur (8,8 poin) dua kali simpangan antar arsitektur (4,5 poin).
+  MLP: −7,31% / −5,04% / +26,29%. LSTM juara di seed 42 (+12,23%) tetapi rugi
+  di seed 7 (−7,23%).
+* **Kemampuan prediksinya praktis sama.** AUC semua arsitektur 0,609–0,628, dan
+  korelasi AUC dengan ROI di 27 run hanya 0,13. MLP dengan 667 ribu parameter
+  tidak lebih baik daripada GRU dengan 67 ribu.
+* **Semua cepat overfit.** Dengan early stopping yang sama, val loss terbaik
+  dicapai di epoch 1–2 untuk CNN, LSTM, BiLSTM, dan Transformer (LSTM dan
+  BiLSTM selalu di epoch 1), epoch 1–5 untuk CNN-LSTM, GRU, dan CNN-BiGRU, dan
+  epoch 3–9 untuk MLP. Hanya TCN yang terus membaik sampai epoch 9–17, sehingga
+  3–4× lebih lama dilatih. Sinyal di data ini tipis: jaringan segera mulai
+  menghafal noise.
+* **Yang cukup konsisten:** TCN selalu rugi kecil (−1,1% s.d. −2,4%) dengan
+  drawdown rata-rata terkecil, dan Transformer selalu untung (+4,4% s.d.
+  +17,0%). Dengan hanya 3 seed, pola seperti ini masih bisa kebetulan (lihat
+  poin pertama).
+* **CNN-BiGRU tetap model utama.** Dengan ensemble 1 hasilnya lemah (2 dari 3
+  seed rugi), tetapi model LATEST memakai ensemble 3 (+3,07% di periode yang
+  hampir sama). Ensemble merata-ratakan beberapa seed sehingga variasinya
+  lebih kecil. Mengganti arsitektur berdasarkan tabel ini sama saja dengan
+  memilih seed yang beruntung.
+* Rata-rata ke-27 run +1,77% (13 dari 27 untung) dengan drawdown rata-rata
+  −13,8%, dibanding buy & hold −6,36%. Strateginya defensif, tetapi edge
+  arsitektur mana pun belum terbukti.
+
+Artinya **arsitektur bukan hambatan utama**. Edge yang nyata harus datang dari
+informasi yang masuk ke model (fitur, data tambahan, definisi label), bukan
+dari bentuk jaringannya.
+
+Ulangi atau perluas, mis. dengan ensemble 3 dan lebih banyak seed:
+
+```bash
+python model_building/compare_models.py --source bitstamp --tag e3_s1 --ensemble 3 --seed 1
+python model_building/compare_models.py --tag e3_s2 --ensemble 3 --seed 2 --data-from e3_s1
+python model_building/compare_models.py --aggregate e3_s1 e3_s2 --tag e3_gabungan   # termasuk uji permutasi
+```
+
+Run perbandingan tidak ikut ter-commit (6–18 MB per run); hanya ringkasannya.
 
 **Langkah riset berikutnya yang disarankan:** filter biaya-terhadap-risiko
 (lewati setup bila fee + slippage > ~15% dari jarak stop loss — di pasar tenang

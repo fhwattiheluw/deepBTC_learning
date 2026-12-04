@@ -1,0 +1,11 @@
+{
+  "source": "bitstamp",
+  "history_days": 2922,
+  "ensemble": 1,
+  "n_folds": 5,
+  "epochs": 60,
+  "seed": 123,
+  "data_start": "2018-12-04 00:00:00+00:00",
+  "data_end": "2026-12-02 17:00:00+00:00",
+  "n_candle": 70098
+}

@@ -453,10 +453,26 @@ def test_aggregate_across_seeds_ranks_by_mean_and_rejects_mismatch(tmp_path, mon
     assert g.loc["gru", "roi_rata_pct"] == -0.5 and g.loc["gru", "seed_untung"] == 1
     assert g.loc["tcn", "seed_untung"] == 2 and g.loc["tcn", "sharpe_rata"] == 1.15
     assert (tmp_path / "gab" / "gabungan.md").exists()
+    assert "Uji permutasi" in (tmp_path / "gab" / "gabungan.md").read_text()
 
     dump_json(tmp_path / "s2" / "pengaturan.json", {"source": "x", "n_candle": 99, "seed": 2})
     with pytest.raises(SystemExit, match="berbeda selain seed"):
         cm.aggregate(["s1", "s2"], tmp_path / "gab2")
+
+
+def test_permutation_test_separates_real_edge_from_noise():
+    from model_building.compare_models import permutation_test
+    rng = np.random.default_rng(1)
+    rows = [{"arsitektur": a, "roi_pct": rng.normal(0, 5), "sharpe": rng.normal(0, 0.5)}
+            for a in "abcdefghi" for _ in range(3)]
+    noise = permutation_test(pd.DataFrame(rows), n_perm=4000)
+    assert noise["p_sharpe"] > 0.05                # semua setara -> pemenang kebetulan
+    for r in rows:
+        if r["arsitektur"] == "c":                 # satu arsitektur benar-benar lebih baik
+            r["roi_pct"] += 25
+            r["sharpe"] += 2.5
+    real = permutation_test(pd.DataFrame(rows), n_perm=4000)
+    assert real["best_arch"] == "c" and real["p_sharpe"] < 0.01
 
 
 def test_data_from_reuses_snapshot_of_another_tag(tmp_path, monkeypatch):

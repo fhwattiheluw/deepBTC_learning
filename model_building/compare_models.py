@@ -406,6 +406,21 @@ def aggregate(tags: list[str], out_dir: Path) -> pd.DataFrame:
             f"| {r['edge_rata_pct']:+.3f}% | {r['menit_rata']} |")
     if incomplete:
         lines += ["", f"Belum lengkap untuk semua seed: {', '.join(incomplete)}"]
+    test = permutation_test(allr) if not incomplete and n_tags >= 2 else None
+    if test:
+        lines += ["", "## Apakah selisihnya nyata atau kebetulan?", "",
+                  f"Uji permutasi ({test['n_perm']:,} kali acak ulang label arsitektur "
+                  f"pada {len(allr)} run):", "",
+                  f"* Sharpe rata-rata terbaik {test['best_sharpe']:.2f} ({test['best_arch']}) "
+                  f"— p = {test['p_sharpe']:.3f}",
+                  f"* ROI rata-rata terbaik {test['best_roi']:+.2f}% — p = {test['p_roi']:.3f} "
+                  f"(median 'terbaik' dari pengelompokan acak: {test['median_best_roi']:+.2f}%)",
+                  f"* simpangan baku ROI di dalam arsitektur {test['sd_within']:.2f} vs "
+                  f"antar arsitektur {test['sd_between']:.2f}", "",
+                  ("p < 0,05: arsitektur terbaik kemungkinan memang lebih baik."
+                   if test["p_sharpe"] < 0.05 else
+                   "p ≥ 0,05: peringkat di atas **tidak bisa dibedakan dari keberuntungan "
+                   "seed**. Tambah seed sebelum memilih arsitektur.")]
     (out_dir / "gabungan.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     plot_seed_spread(allr, out, out_dir / "gabungan_roi_sharpe.png")
 
@@ -418,8 +433,51 @@ def aggregate(tags: list[str], out_dir: Path) -> pd.DataFrame:
               f"{r['roi_max_pct']:>+9.2f}%{str(r['seed_untung']) + '/' + str(r['seed_selesai']):>8}"
               f"{r['sharpe_rata']:>8.2f}{r['sharpe_min']:>7.2f}{r['sharpe_max']:>7.2f}"
               f"{r['max_dd_rata_pct']:>8.2f}%{r['balanced_acc_rata']:>9.4f}{r['auc_rata']:>8.4f}")
+    if test:
+        print(f"\n Uji permutasi: Sharpe terbaik {test['best_sharpe']:.2f} ({test['best_arch']}) "
+              f"p = {test['p_sharpe']:.3f} | ROI terbaik {test['best_roi']:+.2f}% "
+              f"p = {test['p_roi']:.3f}")
+        if test["p_sharpe"] >= 0.05:
+            print(" -> selisih antar arsitektur TIDAK bisa dibedakan dari keberuntungan seed.")
     print(f"\n Berkas: {out_dir}/gabungan.md | .csv | semua_run.csv | gabungan_roi_sharpe.png")
     return out
+
+
+def permutation_test(allr: pd.DataFrame, n_perm: int = 20_000, seed: int = 0) -> dict:
+    """
+    Seberapa sering pengelompokan ACAK run ke arsitektur menghasilkan
+    'pemenang' sebaik yang teramati? Bila sering (p besar), selisih antar
+    arsitektur tidak bisa dibedakan dari variasi seed. Mengoreksi masalah
+    "pilih yang terbaik dari banyak": dengan 9 arsitektur, salah satunya
+    pasti terlihat unggul walaupun semuanya setara.
+    """
+    groups = allr["arsitektur"].to_numpy()
+    roi = allr["roi_pct"].to_numpy(dtype=float)
+    sh = allr["sharpe"].to_numpy(dtype=float)
+    labels, codes = np.unique(groups, return_inverse=True)
+    counts = np.bincount(codes)
+
+    def best(v, c):
+        return (np.bincount(c, weights=v) / counts).max()
+
+    obs_roi, obs_sh = best(roi, codes), best(sh, codes)
+    rng = np.random.default_rng(seed)
+    perm_roi = np.empty(n_perm)
+    perm_sh = np.empty(n_perm)
+    for i in range(n_perm):
+        c = rng.permutation(codes)
+        perm_roi[i], perm_sh[i] = best(roi, c), best(sh, c)
+    means_sh = np.bincount(codes, weights=sh) / counts
+    g = allr.groupby("arsitektur")["roi_pct"]
+    return {
+        "n_perm": n_perm,
+        "best_arch": str(labels[means_sh.argmax()]),
+        "best_sharpe": float(obs_sh), "p_sharpe": float((perm_sh >= obs_sh).mean()),
+        "best_roi": float(obs_roi), "p_roi": float((perm_roi >= obs_roi).mean()),
+        "median_best_roi": float(np.median(perm_roi)),
+        "sd_within": float(g.std(ddof=1).mean()),
+        "sd_between": float(g.mean().std(ddof=1)),
+    }
 
 
 def plot_seed_spread(allr: pd.DataFrame, agg: pd.DataFrame, path: Path) -> None:

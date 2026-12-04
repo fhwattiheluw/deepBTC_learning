@@ -1,0 +1,10 @@
+arsitektur,deskripsi,parameter,waktu_menit,balanced_accuracy,roc_auc,log_loss,edge_sinyal_pct,roi_pct,roi_tahunan_pct,sharpe,max_drawdown_pct,posisi,win_rate_pct,profit_factor,sqn,fold_untung,fold_aktif,buy_hold_pct,periode,ensemble,seed,run
+mlp,DNN fully-connected (window diratakan jadi satu vektor),667395,3.0,0.4305,0.6215,1.055,0.2838,26.29,10.33,0.91,-17.11,302,48.68,1.163,0.992,4/5,5,-6.36,2024-07-17 -> 2026-12-01,1,123,20261204_034453_BTCUSDT_1h_mlp
+cnn,CNN 1D: konvolusi pola lokal + global average pooling,93579,5.4,0.404,0.6077,1.0585,0.1323,-17.14,-7.61,-0.943,-20.33,137,39.42,0.746,-1.212,1/5,3,-6.36,2024-07-17 -> 2026-12-01,1,123,20261204_034758_BTCUSDT_1h_cnn
+lstm,LSTM 2 lapis,84435,11.4,0.424,0.6153,1.0644,0.3354,7.75,3.19,0.323,-22.36,305,45.9,1.057,0.301,4/5,5,-6.36,2024-07-17 -> 2026-12-01,1,123,20261204_035330_BTCUSDT_1h_lstm
+gru,GRU 2 lapis,67179,14.8,0.434,0.631,1.0438,0.1906,18.12,7.26,0.672,-12.61,267,46.82,1.136,0.838,3/5,5,-6.36,2024-07-17 -> 2026-12-01,1,123,20261204_040458_BTCUSDT_1h_gru
+bilstm,LSTM dua arah (bidirectional) 2 lapis,104651,13.5,0.4228,0.6223,1.0494,0.1411,-1.43,-0.6,-0.003,-16.14,236,44.49,0.988,-0.079,4/5,5,-6.36,2024-07-17 -> 2026-12-01,1,123,20261204_042835_BTCUSDT_1h_bilstm
+cnn_lstm,Conv1D + LSTM,152907,8.6,0.4369,0.6205,1.0495,0.4297,-0.68,-0.29,0.014,-10.6,196,44.39,0.993,-0.021,1/5,4,-6.36,2024-07-17 -> 2026-12-01,1,123,20261204_041950_BTCUSDT_1h_cnn_lstm
+cnn_bigru,Conv1D + GRU dua arah (model utama),241611,14.3,0.4284,0.6227,1.0497,0.2641,3.07,1.28,0.178,-14.41,204,45.1,1.029,0.14,4/5,5,-6.36,2024-07-17 -> 2026-12-01,1,123,20261204_044222_BTCUSDT_1h_cnn_bigru
+tcn,Temporal Convolutional Network: konvolusi kausal ber-dilasi + residual,108683,50.8,0.4289,0.6264,1.0497,0.1341,-2.4,-1.02,-0.126,-10.19,94,42.55,0.947,-0.336,3/5,5,-6.36,2024-07-17 -> 2026-12-01,1,123,20261204_045646_BTCUSDT_1h_tcn
+transformer,Transformer encoder: self-attention antar candle,77835,18.2,0.4185,0.6098,1.0811,0.2599,6.69,2.77,0.47,-6.62,102,47.06,1.141,0.326,3/5,5,-6.36,2024-07-17 -> 2026-12-01,1,123,20261204_054743_BTCUSDT_1h_transformer
